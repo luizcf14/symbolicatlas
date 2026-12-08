@@ -8,10 +8,12 @@ composite map print generation for Gemini Vision.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -24,6 +26,14 @@ GRAU = 30.0 / 111319.49079327357
 GRADE = [GRAU, 0, 0, 0, -GRAU, 0]
 PALETA_DIST = ["fde725", "7ad151", "22a884", "2a788e", "414487", "440154"]
 DEFAULT_HIGHLIGHT_COLOR = "#a855f7"
+
+
+class GEEAuthError(RuntimeError):
+    """Raised when per-user Google Earth Engine OAuth credentials are missing or expired."""
+
+    def __init__(self, message: str, expired: bool = False) -> None:
+        super().__init__(message)
+        self.expired = expired
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "ano": 2020,
@@ -66,16 +76,22 @@ class TargetResult:
     tile_url_distance: Optional[str] = None
     summary: str = ""
     missing_sources: List[str] = field(default_factory=list)
+    samples: List[Dict[str, Any]] = field(default_factory=list)
+    n_positive: int = 1
+    n_negative: int = 0
+    neg_distance_img: Any = None
 
 
 class GEEEngine:
     """Manages Earth Engine initialization, datasets, minimalDistance, and spatial queries."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._initialized = False
         self._project: Optional[str] = None
-        self._year_cache: Dict[int, Dict[str, Any]] = {}
+        self._active_auth_key: Optional[str] = None
+        self._active_auth_mode: str = "none"
+        self._year_cache: Dict[Tuple[str, int], Dict[str, Any]] = {}
         # Session store: session_id -> dict(target_id -> TargetResult)
         self._sessions: Dict[str, Dict[str, TargetResult]] = {}
 
@@ -87,17 +103,111 @@ class GEEEngine:
     def project(self) -> Optional[str]:
         return self._project
 
-    def initialize(self, project: Optional[str] = None) -> Dict[str, Any]:
-        """Initialize Earth Engine cleanly (Service Account, EE token, or gcloud ADC)."""
+    @staticmethod
+    def is_user_auth_required() -> bool:
+        raw = os.environ.get("REQUIRE_USER_GEE_AUTH", "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        return bool(os.environ.get("K_SERVICE") and os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip())
+
+    @staticmethod
+    def _looks_like_auth_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            marker in msg
+            for marker in (
+                "unauthenticated",
+                "invalid credentials",
+                "invalid_grant",
+                "token has been expired",
+                "invalid authentication credentials",
+                "401",
+            )
+        )
+
+    @staticmethod
+    def _auth_cache_key(project: Optional[str], access_token: Optional[str] = None) -> str:
+        if access_token:
+            digest = hashlib.sha256(access_token.encode("utf-8")).hexdigest()[:16]
+            return f"oauth:{digest}:{project or ''}"
+        return f"server:{project or ''}"
+
+    @contextmanager
+    def _ee_context(self, project: Optional[str] = None, access_token: Optional[str] = None):
         with self._lock:
+            self._ensure_init(project=project, access_token=access_token)
+            try:
+                yield
+            except GEEAuthError:
+                raise
+            except Exception as exc:
+                if access_token and self._looks_like_auth_error(exc):
+                    self._initialized = False
+                    self._active_auth_key = None
+                    raise GEEAuthError(
+                        "Sua sessão do Google Earth Engine expirou ou foi revogada. "
+                        "Entre novamente com sua conta Google.",
+                        expired=True,
+                    ) from exc
+                raise
+
+    def initialize(
+        self,
+        project: Optional[str] = None,
+        access_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Initialize Earth Engine (per-user OAuth token, Service Account, EE token, or gcloud ADC)."""
+        with self._lock:
+            clean_token = (access_token or "").strip() or None
+            if clean_token:
+                target_project = (project or "").strip()
+                if not target_project:
+                    raise GEEAuthError(
+                        "Informe seu GEE Cloud Project ID nas Configurações "
+                        "(necessário para usar sua própria conta e cota no Earth Engine)."
+                    )
+                auth_key = self._auth_cache_key(target_project, clean_token)
+                if self._initialized and self._active_auth_key == auth_key:
+                    return {"initialized": True, "project": self._project, "auth_mode": "user_oauth"}
+                try:
+                    from google.oauth2.credentials import Credentials
+
+                    creds = Credentials(token=clean_token)
+                    ee.Initialize(credentials=creds, project=target_project)
+                    self._initialized = True
+                    self._project = target_project
+                    self._active_auth_key = auth_key
+                    self._active_auth_mode = "user_oauth"
+                    return {"initialized": True, "project": self._project, "auth_mode": "user_oauth"}
+                except GEEAuthError:
+                    raise
+                except Exception as oauth_exc:
+                    self._initialized = False
+                    self._active_auth_key = None
+                    expired = self._looks_like_auth_error(oauth_exc)
+                    raise GEEAuthError(
+                        f"Falha ao autenticar no Google Earth Engine com sua conta Google: {oauth_exc}",
+                        expired=expired,
+                    ) from oauth_exc
+
+            if self.is_user_auth_required():
+                raise GEEAuthError(
+                    "Faça login com sua conta Google Earth Engine para usar sua própria cota."
+                )
+
             target_project = (
                 project
                 or os.environ.get("GEE_PROJECT")
                 or os.environ.get("GOOGLE_CLOUD_PROJECT")
                 or self._detect_saved_project()
             )
-            if self._initialized and (target_project == self._project or not project):
-                return {"initialized": True, "project": self._project}
+            auth_key = self._auth_cache_key(target_project, None)
+            if self._initialized and self._active_auth_mode == "server" and (
+                self._active_auth_key == auth_key or not project
+            ):
+                return {"initialized": True, "project": self._project, "auth_mode": "server"}
 
             # 1. Optional Service Account JSON key
             sa_key = (
@@ -117,8 +227,9 @@ class GEEEngine:
                         ee.Initialize(credentials=creds)
                     self._initialized = True
                     self._project = sa_proj
-                    self._year_cache.clear()
-                    return {"initialized": True, "project": self._project}
+                    self._active_auth_key = self._auth_cache_key(self._project, None)
+                    self._active_auth_mode = "server"
+                    return {"initialized": True, "project": self._project, "auth_mode": "server"}
                 except Exception:
                     pass
 
@@ -140,10 +251,12 @@ class GEEEngine:
                         ee.Initialize(credentials=adc_creds)
                     self._initialized = True
                     self._project = eff_project
-                    self._year_cache.clear()
-                    return {"initialized": True, "project": self._project}
+                    self._active_auth_key = self._auth_cache_key(self._project, None)
+                    self._active_auth_mode = "server"
+                    return {"initialized": True, "project": self._project, "auth_mode": "server"}
                 except Exception as cr_exc:
                     self._initialized = False
+                    self._active_auth_key = None
                     raise RuntimeError(
                         f"Falha ao inicializar Google Earth Engine no Cloud Run: {cr_exc}"
                     ) from cr_exc
@@ -157,12 +270,13 @@ class GEEEngine:
                     ee.Initialize()
                 self._initialized = True
                 self._project = target_project
-                self._year_cache.clear()
-                return {"initialized": True, "project": self._project}
+                self._active_auth_key = self._auth_cache_key(self._project, None)
+                self._active_auth_mode = "server"
+                return {"initialized": True, "project": self._project, "auth_mode": "server"}
             except Exception as exc:
                 last_exc = exc
 
-            # 3. Fallback to Google Application Default Credentials (gcloud auth application-default login)
+            # 4. Fallback to Google Application Default Credentials (gcloud auth application-default login)
             try:
                 import google.auth
 
@@ -179,10 +293,12 @@ class GEEEngine:
                     ee.Initialize(credentials=adc_creds)
                 self._initialized = True
                 self._project = eff_project
-                self._year_cache.clear()
-                return {"initialized": True, "project": self._project}
+                self._active_auth_key = self._auth_cache_key(self._project, None)
+                self._active_auth_mode = "server"
+                return {"initialized": True, "project": self._project, "auth_mode": "server"}
             except Exception as adc_exc:
                 self._initialized = False
+                self._active_auth_key = None
                 raise RuntimeError(
                     f"Falha ao inicializar Google Earth Engine: {last_exc} (ADC: {adc_exc}). "
                     "Execute `gcloud auth application-default login` ou `earthengine authenticate --scopes=\"https://www.googleapis.com/auth/earthengine,https://www.googleapis.com/auth/cloud-platform\" --force` e defina GEE_PROJECT."
@@ -208,8 +324,25 @@ class GEEEngine:
                 continue
         return None
 
-    def _ensure_init(self, project: Optional[str] = None) -> None:
-        if not self._initialized or (project and project != self._project):
+    def _ensure_init(self, project: Optional[str] = None, access_token: Optional[str] = None) -> None:
+        clean_token = (access_token or "").strip() or None
+        if clean_token:
+            target_project = (project or "").strip()
+            auth_key = self._auth_cache_key(target_project, clean_token)
+            if not self._initialized or self._active_auth_key != auth_key:
+                self.initialize(project=target_project, access_token=clean_token)
+            return
+
+        if self.is_user_auth_required():
+            raise GEEAuthError(
+                "Faça login com sua conta Google Earth Engine para usar sua própria cota."
+            )
+
+        if (
+            not self._initialized
+            or self._active_auth_mode != "server"
+            or (project and project != self._project)
+        ):
             self.initialize(project=project)
 
     def get_year_bundle(
@@ -217,13 +350,22 @@ class GEEEngine:
         ano: int = 2020,
         project: Optional[str] = None,
         on_progress: Optional[Callable[[str, str], None]] = None,
+        access_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Load and cache mosaic, featureMap, harmonics, and base tile layers for a year."""
-        self._ensure_init(project=project)
-        with self._lock:
-            if ano in self._year_cache:
-                return self._year_cache[ano]
+        with self._ee_context(project=project, access_token=access_token):
+            cache_key = (self._active_auth_key or "default", ano)
+            if cache_key in self._year_cache:
+                return self._year_cache[cache_key]
 
+            return self._load_year_bundle_locked(ano=ano, cache_key=cache_key, on_progress=on_progress)
+
+    def _load_year_bundle_locked(
+        self,
+        ano: int,
+        cache_key: Tuple[str, int],
+        on_progress: Optional[Callable[[str, str], None]] = None,
+    ) -> Dict[str, Any]:
         if on_progress:
             on_progress("Lendo metadados do Mosaico, Feature Map e Harmônicos…", "Earth Engine")
 
@@ -444,8 +586,10 @@ class GEEEngine:
             "initial_center": initial_center,
         }
 
-        with self._lock:
-            self._year_cache[ano] = bundle
+        if len(self._year_cache) >= 24:
+            oldest_key = next(iter(self._year_cache))
+            self._year_cache.pop(oldest_key, None)
+        self._year_cache[cache_key] = bundle
         return bundle
 
     @staticmethod
@@ -509,16 +653,54 @@ class GEEEngine:
         analysis_scope: Optional[Dict[str, Any]] = None,
         project: Optional[str] = None,
         on_progress: Optional[Callable[[str, str], None]] = None,
+        samples: Optional[List[Dict[str, Any]]] = None,
+        access_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Port of `leAlvo` + `desenha` from minimalDistance.js.
-        Reads the target vector at (lon, lat), calculates similarity across the
-        visible viewport `bounds`, generates GEE tile URLs, and caches the target
-        images in `session_id` for downstream multi-target spatial operations.
+        Port of `leAlvo` + `desenha` from minimalDistance.js with multi-prototype HITL support.
+        Reads target vectors for one or more positive (`+`) and negative (`-`) samples,
+        calculates multi-prototype minimalDistance across `bounds`/`analysis_scope`,
+        excludes pixels closer to negative prototypes, generates GEE tile URLs, and caches
+        the target images in `session_id` for downstream multi-target spatial operations.
         """
+        with self._ee_context(project=project, access_token=access_token):
+            return self._compute_target_similarity_locked(
+                session_id=session_id,
+                target_id=target_id,
+                label=label,
+                color=color,
+                lon=lon,
+                lat=lat,
+                bounds=bounds,
+                zoom=zoom,
+                params=params,
+                analysis_scope=analysis_scope,
+                project=project,
+                on_progress=on_progress,
+                samples=samples,
+                access_token=access_token,
+            )
+
+    def _compute_target_similarity_locked(
+        self,
+        session_id: str,
+        target_id: str,
+        label: str,
+        color: str,
+        lon: float,
+        lat: float,
+        bounds: List[float],
+        zoom: Optional[int] = None,
+        params: Optional[Dict[str, Any]] = None,
+        analysis_scope: Optional[Dict[str, Any]] = None,
+        project: Optional[str] = None,
+        on_progress: Optional[Callable[[str, str], None]] = None,
+        samples: Optional[List[Dict[str, Any]]] = None,
+        access_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
         cfg = {**DEFAULT_CONFIG, **(params or {})}
         ano = int(cfg["ano"])
-        lado = int(cfg["lado"])
+        default_lado = int(cfg["lado"])
         suavizar = bool(cfg["suavizar"])
         debug = bool(cfg.get("debug", False))
         metrica = str(cfg["metrica"])
@@ -526,7 +708,43 @@ class GEEEngine:
         regra = str(cfg["regra"])
         perc = max(1, min(50, int(cfg["perc"])))
 
-        bundle = self.get_year_bundle(ano=ano, project=project, on_progress=on_progress)
+        norm_samples: List[Dict[str, Any]] = []
+        if isinstance(samples, list) and len(samples) > 0:
+            for s in samples:
+                if not isinstance(s, dict) or s.get("lon") is None or s.get("lat") is None:
+                    continue
+                raw_kind = str(s.get("kind") or "positive").strip().lower()
+                kind = "negative" if raw_kind in ("negative", "neg", "-") else "positive"
+                norm_samples.append(
+                    {
+                        "lon": float(s["lon"]),
+                        "lat": float(s["lat"]),
+                        "lado": int(s.get("lado") or default_lado),
+                        "kind": kind,
+                    }
+                )
+        if not norm_samples:
+            norm_samples = [
+                {
+                    "lon": float(lon),
+                    "lat": float(lat),
+                    "lado": default_lado,
+                    "kind": "positive",
+                }
+            ]
+
+        pos_sample_defs = [s for s in norm_samples if s["kind"] == "positive"]
+        if not pos_sample_defs:
+            raise ValueError("É necessário ao menos uma amostra positiva (+ Classe) para definir o alvo.")
+
+        first_pos = pos_sample_defs[0]
+        lon = first_pos["lon"]
+        lat = first_pos["lat"]
+        lado = first_pos["lado"]
+
+        bundle = self.get_year_bundle(
+            ano=ano, project=project, on_progress=on_progress, access_token=access_token
+        )
         fm_n = bundle["fm_n"]
         mos = bundle["mos"]
         harm = bundle["harm"]
@@ -538,16 +756,37 @@ class GEEEngine:
 
         area = self.janela(lon, lat, lado)
 
-        # 1. Read target signatures in a single getInfo() call
+        # 1. Read all sample signatures in a single getInfo() call
         if on_progress:
-            on_progress(f'Lendo assinatura de "{label}" no Earth Engine…', "Earth Engine")
-        req_dict: Dict[str, Any] = {
-            "mos": self._media(mos, area),
-        }
-        if fm_n is not None:
-            req_dict["fm"] = self._media(fm_n, area)
-        if harm is not None:
-            req_dict["h"] = self._media(harm, area)
+            if len(norm_samples) > 1:
+                on_progress(
+                    f'Lendo {len(norm_samples)} amostras de "{label}" no Earth Engine…',
+                    "Earth Engine",
+                )
+            else:
+                on_progress(f'Lendo assinatura de "{label}" no Earth Engine…', "Earth Engine")
+
+        req_dict: Dict[str, Any] = {}
+        serialized_samples: List[Dict[str, Any]] = []
+        for idx, s in enumerate(norm_samples):
+            s_area = self.janela(s["lon"], s["lat"], s["lado"])
+            req_dict[f"mos_{idx}"] = self._media(mos, s_area)
+            if fm_n is not None:
+                req_dict[f"fm_{idx}"] = self._media(fm_n, s_area)
+            if harm is not None:
+                req_dict[f"h_{idx}"] = self._media(harm, s_area)
+            cx = (math.floor(s["lon"] / GRAU) + 0.5) * GRAU
+            cy = (math.floor(s["lat"] / GRAU) + 0.5) * GRAU
+            hh = s["lado"] * GRAU / 2.0
+            serialized_samples.append(
+                {
+                    "lon": s["lon"],
+                    "lat": s["lat"],
+                    "lado": s["lado"],
+                    "kind": s["kind"],
+                    "box": [[cy - hh, cx - hh], [cy + hh, cx + hh]],
+                }
+            )
 
         vals = ee.Dictionary(req_dict).getInfo()
 
@@ -557,23 +796,46 @@ class GEEEngine:
             vec = [d.get(b) for b in names]
             return [float(x) for x in vec] if all(x is not None for x in vec) else None
 
-        fm_vec = extract_vec(vals.get("fm"), fm_bandas)
-        mos_vec = extract_vec(vals.get("mos"), mos_bandas)
-        h_raw = vals.get("h") if harm is not None else None
-        h_dict = h_raw if (harm is not None and extract_vec(h_raw, nomes_h) is not None) else None
+        pos_sigs: List[Dict[str, Any]] = []
+        neg_sigs: List[Dict[str, Any]] = []
+        for idx, s in enumerate(norm_samples):
+            s_fm = extract_vec(vals.get(f"fm_{idx}"), fm_bandas)
+            s_mos = extract_vec(vals.get(f"mos_{idx}"), mos_bandas)
+            s_h_raw = vals.get(f"h_{idx}") if harm is not None else None
+            s_h = s_h_raw if (harm is not None and extract_vec(s_h_raw, nomes_h) is not None) else None
+            if not s_fm and not s_mos and not s_h:
+                raise ValueError(
+                    "A amostra clicada não possui dados válidos em nenhuma fonte (feature map, mosaico ou harmônicos). "
+                    "Clique em outro ponto sobre o mosaico."
+                )
+            sig = {"fm": s_fm, "mos": s_mos, "h": s_h}
+            if s["kind"] == "negative":
+                neg_sigs.append(sig)
+            else:
+                pos_sigs.append(sig)
 
-        if not fm_vec and not mos_vec and not h_dict:
+        if not pos_sigs:
             raise ValueError(
-                "Essa área clicada não possui dados válidos em nenhuma fonte (feature map, mosaico ou harmônicos). "
-                "Clique em outro ponto sobre o mosaico."
+                "Nenhuma amostra positiva válida encontrada. Clique em um exemplo da classe sobre o mosaico."
             )
 
+        pos_fm_vecs = [s["fm"] for s in pos_sigs if s["fm"] is not None]
+        pos_mos_vecs = [s["mos"] for s in pos_sigs if s["mos"] is not None]
+        pos_h_dicts = [s["h"] for s in pos_sigs if s["h"] is not None]
+        neg_fm_vecs = [s["fm"] for s in neg_sigs if s["fm"] is not None]
+        neg_mos_vecs = [s["mos"] for s in neg_sigs if s["mos"] is not None]
+        neg_h_dicts = [s["h"] for s in neg_sigs if s["h"] is not None]
+
+        fm_vec = pos_fm_vecs[0] if pos_fm_vecs else None
+        mos_vec = pos_mos_vecs[0] if pos_mos_vecs else None
+        h_dict = pos_h_dicts[0] if pos_h_dicts else None
+
         faltam: List[str] = []
-        if not fm_vec:
+        if not pos_fm_vecs:
             faltam.append("feature map")
-        if not mos_vec:
+        if not pos_mos_vecs:
             faltam.append("mosaico")
-        if harm is not None and not h_dict:
+        if harm is not None and not pos_h_dicts:
             faltam.append("harmônicos")
 
         # 2. Optional neighborhood smoothing
@@ -601,17 +863,23 @@ class GEEEngine:
         tot = (p_fm + p_mos + p_harm) or 1.0
         dv = {"fm": p_fm / tot, "mos": p_mos / tot, "harm": p_harm / tot}
 
-        # 4. Source distance builders (exact port of distanciaFM, distanciaMosaico, distanciaHarm)
-        def distancia_fm() -> Any:
-            t = ee.Image.constant(fm_vec).rename(fm_bandas)
+        # 4. Single-prototype & multi-prototype distance builders
+        def _min_dist(imgs: List[Any]) -> Any:
+            if len(imgs) == 1:
+                return imgs[0]
+            return ee.ImageCollection(imgs).min().rename("d")
+
+        def distancia_fm_for(vec: List[float]) -> Any:
+            t = ee.Image.constant(vec).rename(fm_bandas)
             if metrica == "cosseno":
-                nt = math.sqrt(sum(x * x for x in fm_vec)) or 1e-6
+                nt = math.sqrt(sum(x * x for x in vec)) or 1e-6
                 dot = fm_uso.multiply(t).reduce(ee.Reducer.sum())
                 nx = fm_uso.pow(2).reduce(ee.Reducer.sum()).sqrt().max(1e-6)
                 return ee.Image(1).subtract(dot.divide(nx.multiply(nt))).rename("d")
             return fm_uso.subtract(t).pow(2).reduce(ee.Reducer.mean()).sqrt().rename("d")
 
-        def distancia_mosaico() -> Any:
+        dp_mos_img = None
+        if (pos_mos_vecs or neg_mos_vecs) and dv["mos"] > 0:
             dp = mos_uso.reduceRegion(
                 reducer=ee.Reducer.stdDev(),
                 geometry=vista,
@@ -620,51 +888,56 @@ class GEEEngine:
                 maxPixels=int(1e6),
             )
             dp_list = ee.List([ee.Algorithms.If(dp.get(b), dp.get(b), 1e-6) for b in mos_bandas])
-            dp_img = ee.Image.constant(dp_list).rename(mos_bandas).max(1e-6)
-            t = ee.Image.constant(mos_vec).rename(mos_bandas)
-            return mos_uso.subtract(t).divide(dp_img).pow(2).reduce(ee.Reducer.mean()).sqrt().rename("d")
+            dp_mos_img = ee.Image.constant(dp_list).rename(mos_bandas).max(1e-6)
 
-        def distancia_harm() -> Any:
+        def distancia_mos_for(vec: List[float]) -> Any:
+            t = ee.Image.constant(vec).rename(mos_bandas)
+            return mos_uso.subtract(t).divide(dp_mos_img).pow(2).reduce(ee.Reducer.mean()).sqrt().rename("d")
+
+        def distancia_harm_for(hd: Dict[str, float]) -> Any:
             per_idx = []
             for idx in indices_h:
-                d2 = harm_uso.select(f"constante_{idx}").subtract(h_dict[f"constante_{idx}"]).pow(2)
+                d2 = harm_uso.select(f"constante_{idx}").subtract(hd[f"constante_{idx}"]).pow(2)
                 for k in range(1, n_harm_terms + 1):
                     for fn_name in ("cos", "sin"):
                         b = f"{fn_name}{k}_{idx}"
-                        d2 = d2.add(harm_uso.select(b).subtract(h_dict[b]).pow(2).multiply(0.5))
+                        d2 = d2.add(harm_uso.select(b).subtract(hd[b]).pow(2).multiply(0.5))
                 per_idx.append(d2.rename("d2"))
             return ee.ImageCollection(per_idx).mean().sqrt().rename("d")
 
         fontes: List[Dict[str, Any]] = []
-        if fm_vec and dv["fm"] > 0:
+        if pos_fm_vecs and dv["fm"] > 0:
             fontes.append(
                 {
                     "key": "fm",
-                    "short": "Feature Map",
-                    "nome": f"feature map ({metrica})",
-                    "d": distancia_fm(),
+                    "short": "Contexto Espacial",
+                    "nome": f"Contexto Espacial (FM · {metrica})",
+                    "d": _min_dist([distancia_fm_for(v) for v in pos_fm_vecs]),
+                    "d_neg": _min_dist([distancia_fm_for(v) for v in neg_fm_vecs]) if neg_fm_vecs else None,
                     "w": dv["fm"],
                     "max": 0.3 if metrica == "cosseno" else 0.25,
                 }
             )
-        if mos_vec and dv["mos"] > 0:
+        if pos_mos_vecs and dv["mos"] > 0:
             fontes.append(
                 {
                     "key": "mos",
-                    "short": "Mosaico",
-                    "nome": "mosaico (desvios padrão)",
-                    "d": distancia_mosaico(),
+                    "short": "Espectro",
+                    "nome": "Espectro (mosaico)",
+                    "d": _min_dist([distancia_mos_for(v) for v in pos_mos_vecs]),
+                    "d_neg": _min_dist([distancia_mos_for(v) for v in neg_mos_vecs]) if neg_mos_vecs else None,
                     "w": dv["mos"],
                     "max": 2.0,
                 }
             )
-        if h_dict and dv["harm"] > 0:
+        if pos_h_dicts and dv["harm"] > 0:
             fontes.append(
                 {
                     "key": "harm",
-                    "short": "Harmônicos",
-                    "nome": "harmônicos",
-                    "d": distancia_harm(),
+                    "short": "Contexto Temporal",
+                    "nome": "Contexto Temporal (harmônicos)",
+                    "d": _min_dist([distancia_harm_for(hd) for hd in pos_h_dicts]),
+                    "d_neg": _min_dist([distancia_harm_for(hd) for hd in neg_h_dicts]) if neg_h_dicts else None,
                     "w": dv["harm"],
                     "max": 0.3,
                 }
@@ -673,10 +946,10 @@ class GEEEngine:
         if not fontes:
             raise ValueError("Todos os pesos estão em zero ou o alvo não tem dados nas fontes ativas.")
 
-        # 5. Normalization ('posto' or 'mediana')
+        # 5. Normalization ('posto' or 'mediana') — ALWAYS fitted on positive distance so D+ and D- stay comparable
         pcts = list(range(0, 102, 2))
 
-        def posto(img: Any) -> Any:
+        def fit_posto_params(img: Any) -> Tuple[Any, List[float]]:
             tab = img.reduceRegion(
                 reducer=ee.Reducer.percentile(pcts),
                 geometry=vista,
@@ -688,7 +961,7 @@ class GEEEngine:
                 [ee.Number(tab.get(f"d_p{q}")).add(i * 1e-7) for i, q in enumerate(pcts)]
             )
             ys = [q / 100.0 for q in pcts]
-            return img.interpolate(xs, ys, "clamp").rename("d")
+            return xs, ys
 
         def mediana(img: Any) -> Any:
             med = img.reduceRegion(
@@ -701,19 +974,40 @@ class GEEEngine:
             return ee.Number(med.values().get(0)).max(1e-6)
 
         for f in fontes:
-            f["n"] = posto(f["d"]) if normalizacao == "posto" else f["d"].divide(mediana(f["d"])).rename("d")
+            if normalizacao == "posto":
+                xs, ys = fit_posto_params(f["d"])
+                f["n"] = f["d"].interpolate(xs, ys, "clamp").rename("d")
+                f["n_neg"] = (
+                    f["d_neg"].interpolate(xs, ys, "clamp").rename("d")
+                    if f.get("d_neg") is not None
+                    else None
+                )
+            else:
+                med_val = mediana(f["d"])
+                f["n"] = f["d"].divide(med_val).rename("d")
+                f["n_neg"] = (
+                    f["d_neg"].divide(med_val).rename("d")
+                    if f.get("d_neg") is not None
+                    else None
+                )
+
+        def combine_normalized(items: List[Tuple[Any, float]]) -> Any:
+            if regra == "todas":
+                return ee.ImageCollection([img for img, _ in items]).max().rename("d")
+            wt = sum(w for _, w in items) or 1.0
+            weighted = [img.multiply(w / wt) for img, w in items]
+            out = weighted[0]
+            for nxt in weighted[1:]:
+                out = out.add(nxt)
+            return out.rename("d")
 
         w_tot = sum(f["w"] for f in fontes)
-        if regra == "todas":
-            d_img = ee.ImageCollection([f["n"] for f in fontes]).max().rename("d")
-        else:
-            weighted = [f["n"].multiply(f["w"] / w_tot) for f in fontes]
-            d_img = weighted[0]
-            for nxt in weighted[1:]:
-                d_img = d_img.add(nxt)
-            d_img = d_img.rename("d")
+        d_img = combine_normalized([(f["n"], f["w"]) for f in fontes])
 
-        # 6. Compute percentile threshold [perc, 50] over viewport
+        neg_items = [(f["n_neg"], f["w"]) for f in fontes if f.get("n_neg") is not None]
+        d_neg_img = combine_normalized(neg_items) if neg_items else None
+
+        # 6. Compute percentile threshold [perc, 50] over viewport on positive distance D+
         if on_progress:
             on_progress(f'Calculando similaridade (minimalDistance) para "{label}"…', "Earth Engine")
         stats = (
@@ -732,7 +1026,13 @@ class GEEEngine:
         if pk is None or p50 is None:
             raise ValueError("Sem pixels válidos na área visível do mapa para calcular a similaridade.")
 
-        mask_img = d_img.lte(pk).selfMask().rename("mask")
+        pos_mask = d_img.lte(pk)
+        excluded_mask = None
+        if d_neg_img is not None:
+            mask_img = pos_mask.And(d_img.lt(d_neg_img)).selfMask().rename("mask")
+            excluded_mask = pos_mask.And(d_img.gte(d_neg_img)).selfMask().rename("excluded")
+        else:
+            mask_img = pos_mask.selfMask().rename("mask")
         hex_color = self._hex_clean(color)
 
         if on_progress:
@@ -790,6 +1090,42 @@ class GEEEngine:
                 except Exception as exc:
                     layer_errors.append(f"normalizada {f['key']}: {exc}")
 
+            if d_neg_img is not None:
+                try:
+                    neg_dist_url = d_neg_img.getMapId(
+                        {"min": 0, "max": max(p50 * 1.2, 1e-4), "palette": PALETA_DIST}
+                    )["tile_fetcher"].url_format
+                    debug_layers.append(
+                        {
+                            "id": f"target_neg_dist_{target_id}",
+                            "name": f"[DEBUG] Distância negativa (−) · {label}",
+                            "color": "#f43f5e",
+                            "opacity": 0.55,
+                            "kind": "negative_distance",
+                            "tile_url": neg_dist_url,
+                        }
+                    )
+                except Exception as exc:
+                    layer_errors.append(f"distância negativa: {exc}")
+
+            if excluded_mask is not None:
+                try:
+                    excl_url = excluded_mask.getMapId({"palette": ["ef4444"]})[
+                        "tile_fetcher"
+                    ].url_format
+                    debug_layers.append(
+                        {
+                            "id": f"target_neg_excluded_{target_id}",
+                            "name": f"[DEBUG] Excluídos por não-classe (−) · {label}",
+                            "color": "#ef4444",
+                            "opacity": 0.72,
+                            "kind": "negative_excluded",
+                            "tile_url": excl_url,
+                        }
+                    )
+                except Exception as exc:
+                    layer_errors.append(f"excluídos por não-classe: {exc}")
+
         debug_info: Dict[str, Any] = {
             "debug": debug,
             "metrica": metrica,
@@ -801,9 +1137,13 @@ class GEEEngine:
             "scale_m": escala,
             "threshold_pk": round(float(pk), 4),
             "median_p50": round(float(p50), 4),
+            "n_positive": len(pos_sigs),
+            "n_negative": len(neg_sigs),
+            "samples": serialized_samples,
             "sources": [
                 {
                     "key": f["key"],
+                    "label": f["short"],
                     "name": f["nome"],
                     "weight_pct": round(f["w"] / w_tot * 100),
                 }
@@ -820,10 +1160,15 @@ class GEEEngine:
         clusters = self._extract_clusters(mask_img, vista, escala, max_clusters=6)
 
         sources_desc = " · ".join(
-            f"{f['nome'].split(' (')[0]} {round(f['w'] / w_tot * 100)}%" for f in fontes
+            f"{f['short']} {round(f['w'] / w_tot * 100)}%" for f in fontes
+        )
+        samples_desc = (
+            f" [{len(pos_sigs)} +, {len(neg_sigs)} −]"
+            if (len(pos_sigs) > 1 or len(neg_sigs) > 0)
+            else ""
         )
         summary = (
-            f"Alvo '{label}' ({lado}×{lado} px em {lat:.5f}, {lon:.5f}). "
+            f"Alvo '{label}'{samples_desc} ({lado}×{lado} px em {lat:.5f}, {lon:.5f}). "
             f"Fontes: {sources_desc}. Limiar top {perc}%: ≤ {pk:.3f} (mediana {p50:.3f})."
         )
 
@@ -847,16 +1192,16 @@ class GEEEngine:
             tile_url_distance=tile_url_distance,
             summary=summary,
             missing_sources=faltam,
+            samples=serialized_samples,
+            n_positive=len(pos_sigs),
+            n_negative=len(neg_sigs),
+            neg_distance_img=d_neg_img,
         )
 
         with self._lock:
             self._sessions.setdefault(session_id, {})[target_id] = result
 
-        # Window rectangle coordinates for drawing the target sample box on Leaflet
-        cx = (math.floor(lon / GRAU) + 0.5) * GRAU
-        cy = (math.floor(lat / GRAU) + 0.5) * GRAU
-        h = lado * GRAU / 2.0
-        target_box = [[cy - h, cx - h], [cy + h, cx + h]]
+        target_box = serialized_samples[0]["box"]
 
         return {
             "target_id": target_id,
@@ -872,6 +1217,9 @@ class GEEEngine:
             "tile_url_mask": tile_url_mask,
             "tile_url_distance": tile_url_distance,
             "target_box": target_box,
+            "samples": serialized_samples,
+            "n_positive": len(pos_sigs),
+            "n_negative": len(neg_sigs),
             "clusters": clusters,
             "summary": summary,
             "missing_sources": faltam,
@@ -939,6 +1287,7 @@ class GEEEngine:
         highlight_color: str = DEFAULT_HIGHLIGHT_COLOR,
         project: Optional[str] = None,
         debug: bool = False,
+        access_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         High-resolution (30 m) topological island detector over a broad scope:
@@ -948,7 +1297,32 @@ class GEEEngine:
         3. Removes continental landmasses touching the outer border -> every
            remaining land polygon inside `scope_geom` with area >= 0.18 ha is a true island!
         """
-        bundle = self.get_year_bundle(ano=ano, project=project)
+        with self._ee_context(project=project, access_token=access_token):
+            return self._compute_island_count_locked(
+                session_id=session_id,
+                bounds=bounds,
+                analysis_scope=analysis_scope,
+                reference_point=reference_point,
+                ano=ano,
+                highlight_color=highlight_color,
+                project=project,
+                debug=debug,
+                access_token=access_token,
+            )
+
+    def _compute_island_count_locked(
+        self,
+        session_id: str,
+        bounds: List[float],
+        analysis_scope: Optional[Dict[str, Any]] = None,
+        reference_point: Optional[Dict[str, Any]] = None,
+        ano: int = 2020,
+        highlight_color: str = DEFAULT_HIGHLIGHT_COLOR,
+        project: Optional[str] = None,
+        debug: bool = False,
+        access_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        bundle = self.get_year_bundle(ano=ano, project=project, access_token=access_token)
         mos = bundle["mos"]
 
         scope_bounds, scope_geom, scope_label = self.resolve_analysis_scope(analysis_scope, bounds)
@@ -1186,16 +1560,34 @@ class GEEEngine:
         reference_point: Optional[Dict[str, Any]] = None,
         highlight_color: str = DEFAULT_HIGHLIGHT_COLOR,
         project: Optional[str] = None,
+        access_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Multi-tile high-resolution object counter for ANY clicked target class over a broad scope.
         Splits wide scopes into a 2x2 or 3x3 grid of sub-tiles so GEE vectorizes at fine
         resolution (30m-60m) without losing small objects or hitting maxPixels limits.
         """
-        self._ensure_init(project=project)
-        with self._lock:
-            sess = self._sessions.get(session_id, {})
-            primary = sess.get(primary_target_id)
+        with self._ee_context(project=project, access_token=access_token):
+            return self._compute_broad_count_locked(
+                session_id=session_id,
+                primary_target_id=primary_target_id,
+                bounds=bounds,
+                analysis_scope=analysis_scope,
+                reference_point=reference_point,
+                highlight_color=highlight_color,
+            )
+
+    def _compute_broad_count_locked(
+        self,
+        session_id: str,
+        primary_target_id: str,
+        bounds: List[float],
+        analysis_scope: Optional[Dict[str, Any]] = None,
+        reference_point: Optional[Dict[str, Any]] = None,
+        highlight_color: str = DEFAULT_HIGHLIGHT_COLOR,
+    ) -> Dict[str, Any]:
+        sess = self._sessions.get(session_id, {})
+        primary = sess.get(primary_target_id)
         if not primary or primary.mask_img is None:
             raise ValueError(f"Alvo '{primary_target_id}' não encontrado na sessão.")
 
@@ -1387,17 +1779,45 @@ class GEEEngine:
         analysis_scope: Optional[Dict[str, Any]] = None,
         highlight_color: str = DEFAULT_HIGHLIGHT_COLOR,
         project: Optional[str] = None,
+        access_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Compute exact GEE spatial relationship for a primary target mask relative to either:
         - a second computed target mask (`reference_target_id`, e.g., Cities), OR
         - a named geographic reference point (`reference_point`, e.g., São Luís).
         """
-        self._ensure_init(project=project)
-        with self._lock:
-            sess = self._sessions.get(session_id, {})
-            primary = sess.get(primary_target_id)
-            reference = sess.get(reference_target_id) if reference_target_id else None
+        with self._ee_context(project=project, access_token=access_token):
+            return self._compute_spatial_relation_locked(
+                session_id=session_id,
+                relation_type=relation_type,
+                primary_target_id=primary_target_id,
+                reference_target_id=reference_target_id,
+                bounds=bounds,
+                zoom=zoom,
+                max_distance_m=max_distance_m,
+                proximity_pct=proximity_pct,
+                reference_point=reference_point,
+                analysis_scope=analysis_scope,
+                highlight_color=highlight_color,
+            )
+
+    def _compute_spatial_relation_locked(
+        self,
+        session_id: str,
+        relation_type: str,
+        primary_target_id: str,
+        reference_target_id: Optional[str],
+        bounds: List[float],
+        zoom: Optional[int] = None,
+        max_distance_m: Optional[float] = None,
+        proximity_pct: int = 20,
+        reference_point: Optional[Dict[str, Any]] = None,
+        analysis_scope: Optional[Dict[str, Any]] = None,
+        highlight_color: str = DEFAULT_HIGHLIGHT_COLOR,
+    ) -> Dict[str, Any]:
+        sess = self._sessions.get(session_id, {})
+        primary = sess.get(primary_target_id)
+        reference = sess.get(reference_target_id) if reference_target_id else None
 
         has_ref_point = bool(
             isinstance(reference_point, dict)
@@ -1674,6 +2094,7 @@ class GEEEngine:
         analysis_scope: Optional[Dict[str, Any]] = None,
         highlight_color: str = DEFAULT_HIGHLIGHT_COLOR,
         project: Optional[str] = None,
+        access_token: Optional[str] = None,
     ) -> bytes:
         """
         Render a crisp, CORS-free composite PNG print of the current map viewport
@@ -1681,7 +2102,36 @@ class GEEEngine:
         annotated with target pins, named reference point + distance rings, numbered
         GEE cluster badges, legend, and cardinal orientation for Gemini Vision.
         """
-        bundle = self.get_year_bundle(ano=ano, project=project)
+        with self._ee_context(project=project, access_token=access_token):
+            return self._render_composite_print_locked(
+                session_id=session_id,
+                bounds=bounds,
+                ano=ano,
+                dimensions=dimensions,
+                reference_point=reference_point,
+                clusters=clusters,
+                all_points=all_points,
+                analysis_scope=analysis_scope,
+                highlight_color=highlight_color,
+                project=project,
+                access_token=access_token,
+            )
+
+    def _render_composite_print_locked(
+        self,
+        session_id: str,
+        bounds: List[float],
+        ano: int = 2020,
+        dimensions: int = 1024,
+        reference_point: Optional[Dict[str, Any]] = None,
+        clusters: Optional[List[Dict[str, Any]]] = None,
+        all_points: Optional[List[Dict[str, Any]]] = None,
+        analysis_scope: Optional[Dict[str, Any]] = None,
+        highlight_color: str = DEFAULT_HIGHLIGHT_COLOR,
+        project: Optional[str] = None,
+        access_token: Optional[str] = None,
+    ) -> bytes:
+        bundle = self.get_year_bundle(ano=ano, project=project, access_token=access_token)
         west, south, east, north = bounds
         region = ee.Geometry.Rectangle([west, south, east, north], None, False)
 
@@ -1896,6 +2346,23 @@ class GEEEngine:
     def clear_session(self, session_id: str) -> None:
         with self._lock:
             self._sessions.pop(session_id, None)
+
+    def remove_session_target(self, session_id: str, target_id: str) -> None:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is not None:
+                sess.pop(target_id, None)
+
+    def clear_spatial_result(self, session_id: str) -> None:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is not None:
+                sess.pop("__spatial_result__", None)
+
+    def get_session_target_ids(self, session_id: str) -> List[str]:
+        with self._lock:
+            sess = self._sessions.get(session_id, {})
+            return [tid for tid in sess.keys() if tid != "__spatial_result__"]
 
     def get_session_targets_info(self, session_id: str) -> List[Dict[str, Any]]:
         with self._lock:

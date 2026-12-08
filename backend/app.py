@@ -17,8 +17,9 @@ from typing import Any, Callable, Dict, Optional
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, request, send_file, send_from_directory, stream_with_context
 from flask_cors import CORS
+import requests as http_requests
 
-from backend.gee_engine import DEFAULT_CONFIG, DEFAULT_HIGHLIGHT_COLOR, GEEEngine
+from backend.gee_engine import DEFAULT_CONFIG, DEFAULT_HIGHLIGHT_COLOR, GEEAuthError, GEEEngine
 from backend.llm_service import DEFAULT_MODEL, analyze_map_print, discuss_result, plan_query
 from backend.storage import (
     build_combined_geojson,
@@ -54,8 +55,30 @@ def _get_gee_project() -> Optional[str]:
     return (data.get("gee_project") or "").strip() or None
 
 
+def _get_gee_access_token() -> Optional[str]:
+    tok = (request.headers.get("X-Gee-Access-Token") or "").strip()
+    if tok:
+        return tok
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip() or None
+    return None
+
+
 def _error_response(exc: Exception, status: int = 400):
     traceback.print_exc()
+    if isinstance(exc, GEEAuthError):
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "auth_required": True,
+                    "auth_expired": exc.expired,
+                    "error": str(exc),
+                }
+            ),
+            401,
+        )
     return jsonify({"ok": False, "error": str(exc)}), status
 
 
@@ -70,6 +93,17 @@ def _stream_ndjson(worker: Callable[[Callable[[str, str], None]], Dict[str, Any]
         try:
             payload = worker(emit)
             events.put({"type": "result", **payload})
+        except GEEAuthError as exc:
+            traceback.print_exc()
+            events.put(
+                {
+                    "type": "error",
+                    "ok": False,
+                    "auth_required": True,
+                    "auth_expired": exc.expired,
+                    "error": str(exc),
+                }
+            )
         except Exception as exc:
             traceback.print_exc()
             events.put({"type": "error", "ok": False, "error": str(exc)})
@@ -115,10 +149,79 @@ def health():
             "gee_project": gee.project or os.environ.get("GEE_PROJECT") or "",
             "gemini_configured": has_env_gemini,
             "gemini_model": os.environ.get("GEMINI_MODEL", DEFAULT_MODEL),
+            "oauth_client_id": os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip(),
+            "require_user_gee_auth": gee.is_user_auth_required(),
             "debug_mode": os.environ.get("DEBUG_MODE", "").strip().lower() in ("1", "true", "yes", "on"),
             "defaults": DEFAULT_CONFIG,
         }
     )
+
+
+@app.route("/api/gee/projects", methods=["GET"])
+def api_list_gee_projects():
+    """List active Google Cloud projects accessible to the signed-in user's OAuth token."""
+    access_token = _get_gee_access_token()
+    if not access_token:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "auth_required": True,
+                    "error": "Faça login com sua conta Google primeiro.",
+                }
+            ),
+            401,
+        )
+
+    try:
+        resp = http_requests.get(
+            "https://cloudresourcemanager.googleapis.com/v1/projects",
+            params={"pageSize": 100},
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15,
+        )
+        if resp.status_code == 401:
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "auth_required": True,
+                        "auth_expired": True,
+                        "error": "Sessão Google expirada. Entre novamente.",
+                    }
+                ),
+                401,
+            )
+        if resp.status_code != 200:
+            return jsonify(
+                {
+                    "ok": True,
+                    "projects": [],
+                    "warning": "Não foi possível listar automaticamente seus projetos GCP — digite o Project ID manualmente.",
+                }
+            )
+
+        raw_projects = resp.json().get("projects") or []
+        projects = [
+            {
+                "projectId": p["projectId"],
+                "name": p.get("name") or p["projectId"],
+            }
+            for p in raw_projects
+            if isinstance(p, dict)
+            and p.get("projectId")
+            and p.get("lifecycleState", "ACTIVE") == "ACTIVE"
+        ]
+        projects.sort(key=lambda p: (0 if p["projectId"].startswith("ee-") else 1, p["projectId"].lower()))
+        return jsonify({"ok": True, "projects": projects})
+    except Exception:
+        return jsonify(
+            {
+                "ok": True,
+                "projects": [],
+                "warning": "Não foi possível listar automaticamente seus projetos GCP — digite o Project ID manualmente.",
+            }
+        )
 
 
 @app.route("/api/init", methods=["POST"])
@@ -128,16 +231,22 @@ def api_init():
         data: Dict[str, Any] = request.get_json(silent=True) or {}
         ano = int(data.get("ano", DEFAULT_CONFIG["ano"]))
         project = _get_gee_project()
+        access_token = _get_gee_access_token()
         stream = bool(data.get("stream", False))
 
         def worker(emit: Callable[[str, str], None]) -> Dict[str, Any]:
             emit("Conectando ao Google Earth Engine…", "Earth Engine")
-            init_info = gee.initialize(project=project)
+            init_info = gee.initialize(project=project, access_token=access_token)
             emit(
                 f"Carregando Mosaico MapBiomas {ano}, Feature Map e Harmônicos…",
                 "Earth Engine",
             )
-            bundle = gee.get_year_bundle(ano=ano, project=project, on_progress=emit)
+            bundle = gee.get_year_bundle(
+                ano=ano,
+                project=project,
+                on_progress=emit,
+                access_token=access_token,
+            )
             return {
                 "ok": True,
                 "project": init_info.get("project"),
@@ -194,13 +303,43 @@ def api_compute_target():
         target_id = str(data.get("target_id") or "alvo_1")
         label = str(data.get("label") or "Alvo")
         color = str(data.get("color") or "#00e5a0")
-        lon = float(data["lon"])
-        lat = float(data["lat"])
+        samples = data.get("samples")
+        raw_lon = data.get("lon")
+        raw_lat = data.get("lat")
+        if (raw_lon is None or raw_lat is None) and isinstance(samples, list):
+            pos = next(
+                (
+                    s
+                    for s in samples
+                    if isinstance(s, dict)
+                    and str(s.get("kind") or "positive").strip().lower() in ("positive", "pos", "+")
+                    and s.get("lon") is not None
+                    and s.get("lat") is not None
+                ),
+                None,
+            )
+            if pos is None:
+                pos = next(
+                    (
+                        s
+                        for s in samples
+                        if isinstance(s, dict) and s.get("lon") is not None and s.get("lat") is not None
+                    ),
+                    None,
+                )
+            if pos is not None:
+                raw_lon = pos["lon"]
+                raw_lat = pos["lat"]
+        if raw_lon is None or raw_lat is None:
+            raise ValueError("Informe ao menos uma amostra positiva (+ Classe) com coordenadas válidas.")
+        lon = float(raw_lon)
+        lat = float(raw_lat)
         bounds = [float(x) for x in data["bounds"]]
         zoom = int(data["zoom"]) if data.get("zoom") is not None else None
         params = data.get("params") or {}
         analysis_scope = data.get("analysis_scope")
         project = _get_gee_project()
+        access_token = _get_gee_access_token()
         stream = bool(data.get("stream", False))
 
         def worker(emit: Callable[[str, str], None]) -> Dict[str, Any]:
@@ -217,8 +356,14 @@ def api_compute_target():
                 analysis_scope=analysis_scope,
                 project=project,
                 on_progress=emit,
+                samples=samples,
+                access_token=access_token,
             )
-            return {"ok": True, "result": result}
+            return {
+                "ok": True,
+                "result": result,
+                "session_target_ids": gee.get_session_target_ids(session_id),
+            }
 
         if stream:
             return _stream_ndjson(worker)
@@ -249,13 +394,19 @@ def api_analyze():
         highlight_color = str(data.get("highlight_color") or DEFAULT_HIGHLIGHT_COLOR)
         debug = bool(data.get("debug", False))
         project = _get_gee_project()
+        access_token = _get_gee_access_token()
         api_key = _get_gemini_key()
         targets_info_req = data.get("targets_info")
+        followup_question = str(data.get("followup_question") or "").strip() or None
+        discussion_history = data.get("discussion_history") or None
         browser_b64 = data.get("screenshot_base64")
         prefer_browser_req = bool(data.get("prefer_browser_screenshot", False))
         stream = bool(data.get("stream", False))
 
         def worker(emit: Callable[[str, str], None]) -> Dict[str, Any]:
+            # Clear any previous spatial result so prints without spatial_operation stay clean
+            gee.clear_spatial_result(session_id)
+
             # 1. Exact GEE spatial relation or broad-scope high-res counting
             spatial_result = None
             spatial_op = plan.get("spatial_operation")
@@ -273,6 +424,7 @@ def api_analyze():
                     highlight_color=highlight_color,
                     project=project,
                     debug=debug,
+                    access_token=access_token,
                 )
             elif op_type == "count" and spatial_op.get("primary_target_id"):
                 emit("Contando manchas em alta resolução no Earth Engine…", "Earth Engine")
@@ -284,6 +436,7 @@ def api_analyze():
                     reference_point=ref_point,
                     highlight_color=highlight_color,
                     project=project,
+                    access_token=access_token,
                 )
             elif (
                 isinstance(spatial_op, dict)
@@ -304,6 +457,7 @@ def api_analyze():
                     analysis_scope=analysis_scope,
                     highlight_color=highlight_color,
                     project=project,
+                    access_token=access_token,
                 )
 
             # Effective bounds cover the entire broad analysis scope (even if user zoomed in to click!)
@@ -321,7 +475,7 @@ def api_analyze():
             print_clusters = (
                 spatial_result.get("clusters")
                 if spatial_result and spatial_result.get("clusters")
-                else (targets_info[0].get("clusters") if targets_info else None)
+                else (targets_info[-1].get("clusters") if targets_info else None)
             )
             print_all_points = spatial_result.get("all_points") if spatial_result else None
 
@@ -346,6 +500,7 @@ def api_analyze():
                         analysis_scope=analysis_scope,
                         highlight_color=highlight_color,
                         project=project,
+                        access_token=access_token,
                     )
                 except Exception:
                     if browser_b64:
@@ -364,6 +519,8 @@ def api_analyze():
                 viewport_bounds=effective_bounds,
                 screenshot_bytes=screenshot_bytes,
                 api_key=api_key,
+                discussion_history=discussion_history,
+                followup_question=followup_question,
             )
 
             print_preview = "data:image/png;base64," + base64.b64encode(screenshot_bytes).decode("ascii")
@@ -434,13 +591,25 @@ def api_discuss():
             try:
                 updated_history = list(history) + [
                     {"role": "user", "text": message},
-                    {"role": "assistant", "text": result["reply"], "focus": result.get("focus")},
+                    {
+                        "role": "assistant",
+                        "text": result["reply"],
+                        "focus": result.get("focus"),
+                        "action": result.get("action"),
+                    },
                 ]
                 update_chat_history(saved_id, updated_history)
             except Exception:
                 pass
 
-        return jsonify({"ok": True, "reply": result["reply"], "focus": result.get("focus")})
+        return jsonify(
+            {
+                "ok": True,
+                "reply": result["reply"],
+                "focus": result.get("focus"),
+                "action": result.get("action"),
+            }
+        )
     except Exception as exc:
         return _error_response(exc, status=400)
 
@@ -463,6 +632,16 @@ def api_clear_session():
     session_id = str(data.get("session_id") or "default")
     gee.clear_session(session_id)
     return jsonify({"ok": True})
+
+
+@app.route("/api/session/target/remove", methods=["POST"])
+def api_remove_session_target():
+    data: Dict[str, Any] = request.get_json(silent=True) or {}
+    session_id = str(data.get("session_id") or "default")
+    target_id = str(data.get("target_id") or "").strip()
+    if target_id:
+        gee.remove_session_target(session_id, target_id)
+    return jsonify({"ok": True, "session_target_ids": gee.get_session_target_ids(session_id)})
 
 
 @app.route("/api/saved", methods=["GET"])

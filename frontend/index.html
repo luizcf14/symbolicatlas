@@ -41,6 +41,9 @@
       <span class="debug-dot"></span>
       <span>DEBUG</span>
     </button>
+    <button id="btn-google-auth" class="pill-btn google-auth-pill hidden" title="Entrar com sua própria conta Google Earth Engine">
+      <span id="google-auth-text">Entrar com Google</span>
+    </button>
     <button id="btn-gee-status" class="pill-btn status-pill" title="Status do Google Earth Engine">
       <span class="status-dot connecting" id="gee-dot"></span>
       <span id="gee-status-text">Conectando GEE…</span>
@@ -130,6 +133,57 @@
         <button id="btn-cancel-flow" class="ghost-btn" title="Cancelar">Cancelar</button>
       </div>
     </div>
+
+    <!-- Per-Round Weights Row (Espectro · Contexto Espacial · Contexto Temporal) -->
+    <div id="marking-weights-row" class="weights-row">
+      <span class="weights-row-label" title="Ajuste quanto cada dimensão pesa na busca por pixels semelhantes nesta rodada">Pesos desta rodada</span>
+      <div class="weights-sliders">
+        <label class="weight-pill" title="Assinatura espectral das bandas e índices (Mosaico)">
+          <span>Espectro</span>
+          <input id="round-peso-mos" type="range" min="0" max="1" step="0.05" value="0.5" />
+          <strong id="lbl-round-mos">20%</strong>
+        </label>
+        <label class="weight-pill" title="Contexto espacial, textura e vizinhança (Feature Map)">
+          <span>Contexto Espacial</span>
+          <input id="round-peso-fm" type="range" min="0" max="1" step="0.05" value="1" />
+          <strong id="lbl-round-fm">40%</strong>
+        </label>
+        <label class="weight-pill" title="Comportamento sazonal ao longo do ano (Harmônicos)">
+          <span>Contexto Temporal</span>
+          <input id="round-peso-harm" type="range" min="0" max="1" step="0.05" value="1" />
+          <strong id="lbl-round-harm">40%</strong>
+        </label>
+      </div>
+    </div>
+
+    <!-- Human-in-the-Loop (HITL) Target Review Toolbar -->
+    <div id="review-toolbar" class="review-toolbar hidden">
+      <div id="review-target-tabs" class="review-target-tabs hidden"></div>
+      <div class="review-group">
+        <div class="mode-switch" role="group" aria-label="Tipo de amostra ao clicar no mapa">
+          <button type="button" id="btn-mode-pos" class="mode-btn pos active" title="Clicar no mapa adiciona exemplo da classe (+)">
+            <span>+ Classe</span>
+            <span id="cnt-pos" class="mode-count">1</span>
+          </button>
+          <button type="button" id="btn-mode-neg" class="mode-btn neg" title="Clicar no mapa marca o que NÃO é a classe (−)">
+            <span>&minus; Não-classe</span>
+            <span id="cnt-neg" class="mode-count">0</span>
+          </button>
+        </div>
+
+        <label class="micro-select-wrap review-perc-wrap" title="Percentual dos pixels mais parecidos na área de análise">
+          <span>Top</span>
+          <input id="review-perc" type="range" min="1" max="25" step="1" value="5" />
+          <strong id="lbl-review-perc">5%</strong>
+        </label>
+      </div>
+
+      <div class="review-group">
+        <button type="button" id="btn-undo-sample" class="ghost-btn btn-xs" title="Remover a última amostra adicionada">Desfazer</button>
+        <button type="button" id="btn-reset-samples" class="ghost-btn btn-xs" title="Manter apenas a amostra inicial ou reescolher">Limpar extras</button>
+        <button type="button" id="btn-confirm-target" class="primary-btn btn-sm" title="Confirmar amostras e prosseguir">Confirmar e analisar com IA</button>
+      </div>
+    </div>
   </div>
 
   <!-- Floating Loading Pill (Top-Center) -->
@@ -177,7 +231,7 @@
       <input
         id="discuss-input"
         type="text"
-        placeholder="Discutir este resultado… (ex: qual a maior ilha?)"
+        placeholder="Discutir este resultado… (ex: quais as praias mais próximas?)"
       />
       <button type="submit" id="discuss-submit" class="discuss-send-btn" title="Enviar pergunta de acompanhamento">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
@@ -192,6 +246,8 @@
       <button id="btn-export-html" class="secondary-btn" title="Baixar relatório completo em HTML">HTML</button>
       <button id="btn-export-geojson" class="secondary-btn" title="Baixar camadas em GeoJSON (QGIS)">GeoJSON</button>
       <button id="btn-show-print" class="secondary-btn hidden" title="Visualizar ou baixar o print do mapa">Print</button>
+      <button id="btn-refine-targets" class="secondary-btn hidden" title="Voltar e adicionar amostras + ou − antes de reavaliar com a IA">Refinar alvos</button>
+      <button id="btn-add-class" class="secondary-btn hidden" title="Mapear uma nova classe no mapa e adicioná-la ao contexto da IA">+ Nova classe</button>
       <button id="btn-recompute" class="ghost-btn" title="Recalcular na área original da pergunta (mesmo se você moveu o mapa)">Recalcular</button>
       <button id="btn-recompute-here" class="ghost-btn hidden" title="Aplicar os mesmos alvos à nova área visível do mapa">Nesta tela</button>
       <button id="btn-clear-all" class="ghost-btn">Limpar</button>
@@ -233,13 +289,31 @@
       </div>
 
       <div class="modal-body">
+        <div id="oauth-settings-box" class="form-group oauth-settings-box hidden">
+          <div class="oauth-row">
+            <div class="oauth-copy">
+              <div class="oauth-title">Conta Google Earth Engine (seu uso e cota)</div>
+              <div id="oauth-account-status" class="oauth-status">Não conectado — entre com sua conta Google para usar sua própria cota no GEE.</div>
+            </div>
+            <div class="oauth-actions">
+              <button id="btn-settings-google-login" class="primary-btn btn-sm" type="button">Entrar com Google</button>
+              <button id="btn-settings-google-logout" class="ghost-btn btn-xs hidden" type="button">Sair</button>
+            </div>
+          </div>
+        </div>
+
         <div class="form-group">
-          <label for="cfg-gemini-key">Google Gemini API Key <small>(opcional se já estiver no .env)</small></label>
+          <label for="cfg-gemini-key">Google Gemini API Key <small id="lbl-gemini-key-hint">(opcional se já estiver no .env)</small></label>
           <input id="cfg-gemini-key" type="password" placeholder="AIza..." />
         </div>
 
         <div class="form-group">
-          <label for="cfg-gee-project">GEE Cloud Project ID <small>(opcional se já estiver no .env)</small></label>
+          <label for="cfg-gee-project">GEE Cloud Project ID <small id="lbl-gee-project-hint">(opcional se já estiver no .env)</small></label>
+          <div id="gee-project-picker-row" class="inline-row project-picker-row hidden">
+            <select id="cfg-gee-project-select" title="Projetos GCP da sua conta Google"></select>
+            <button id="btn-refresh-projects" class="ghost-btn btn-xs" type="button" title="Atualizar lista de projetos GCP">↻</button>
+          </div>
+          <small id="gee-projects-hint" class="projects-hint hidden"></small>
           <div class="inline-row">
             <input id="cfg-gee-project" type="text" placeholder="ex: ee-seu-usuario ou projeto-gcp" />
             <button id="btn-reconnect-gee" class="secondary-btn" type="button">Conectar</button>
@@ -262,22 +336,22 @@
 
         <div class="grid-3">
           <div class="form-group">
-            <label for="cfg-peso-fm">Peso FM: <strong id="lbl-fm">1.0</strong></label>
-            <input id="cfg-peso-fm" type="range" min="0" max="1" step="0.05" value="1" />
-          </div>
-          <div class="form-group">
-            <label for="cfg-peso-mos">Peso Mosaico: <strong id="lbl-mos">0.5</strong></label>
+            <label for="cfg-peso-mos" title="Assinatura espectral (Mosaico)">Espectro (padrão): <strong id="lbl-mos">0.5</strong></label>
             <input id="cfg-peso-mos" type="range" min="0" max="1" step="0.05" value="0.5" />
           </div>
           <div class="form-group">
-            <label for="cfg-peso-harm">Peso Harm.: <strong id="lbl-harm">1.0</strong></label>
+            <label for="cfg-peso-fm" title="Contexto espacial e textura (Feature Map)">Contexto Espacial (padrão): <strong id="lbl-fm">1.0</strong></label>
+            <input id="cfg-peso-fm" type="range" min="0" max="1" step="0.05" value="1" />
+          </div>
+          <div class="form-group">
+            <label for="cfg-peso-harm" title="Dinâmica sazonal anual (Harmônicos)">Contexto Temporal (padrão): <strong id="lbl-harm">1.0</strong></label>
             <input id="cfg-peso-harm" type="range" min="0" max="1" step="0.05" value="1" />
           </div>
         </div>
 
         <div class="grid-3">
           <div class="form-group">
-            <label for="cfg-metrica">Métrica FM</label>
+            <label for="cfg-metrica">Métrica Espacial</label>
             <select id="cfg-metrica">
               <option value="euclidiana">Euclidiana</option>
               <option value="cosseno">Cosseno</option>
@@ -353,7 +427,7 @@
             <span><strong>Modo DEBUG</strong> — ativar todas as camadas usadas na seleção do alvo</span>
           </label>
           <small class="debug-hint">
-            Mantém visíveis no mapa o Feature Map, Harmônicos, distâncias e percentis individuais por fonte (FM, Mosaico, Harmônicos), distância contínua combinada e gradiente espacial.
+            Mantém visíveis no mapa as camadas de entrada (Espectro/Mosaico, Contexto Espacial/FM e Contexto Temporal/Harmônicos), distâncias e percentis individuais por dimensão, distância contínua combinada e gradiente espacial.
           </small>
         </div>
       </div>
@@ -380,11 +454,53 @@
     </div>
   </div>
 
+  <!-- Add New Class Mid-Discussion Modal -->
+  <div id="add-class-modal" class="modal-backdrop hidden">
+    <form id="add-class-form" class="glass-panel modal-card modal-card-sm" autocomplete="off">
+      <div class="panel-header">
+        <span>Adicionar nova classe ao mapa e à discussão</span>
+        <button class="close-btn" id="close-add-class" type="button">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="add-class-label">Nome da nova classe</label>
+          <input
+            id="add-class-label"
+            type="text"
+            required
+            placeholder="Ex: Praia, Área urbana, Lagoa, Pastagem"
+          />
+        </div>
+
+        <div class="form-group">
+          <label for="add-class-relation">Relação espacial (opcional)</label>
+          <select id="add-class-relation"></select>
+        </div>
+
+        <div class="form-group">
+          <label for="add-class-question">Pergunta para a IA responder após mapear (opcional)</label>
+          <input
+            id="add-class-question"
+            type="text"
+            placeholder="Ex: Quais as praias mais próximas desses manguezais?"
+          />
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-cancel-add-class" class="ghost-btn" type="button">Cancelar</button>
+        <button id="btn-start-add-class" class="primary-btn btn-sm" type="submit">Marcar no mapa</button>
+      </div>
+    </form>
+  </div>
+
   <script
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
     integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
     crossorigin=""
   ></script>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="/app.js"></script>
 </body>
 </html>

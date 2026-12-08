@@ -14,7 +14,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional
+import unicodedata
+from typing import Any, Dict, List, Optional, Set
 
 from google import genai
 from google.genai import types
@@ -44,6 +45,18 @@ def _extract_json(text: str) -> Dict[str, Any]:
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     return json.loads(cleaned)
+
+
+def _slugify_target_id(raw: str, existing_ids: Set[str]) -> str:
+    """Normalize a target id/label into a safe ASCII slug unique against existing_ids."""
+    norm = unicodedata.normalize("NFKD", str(raw or "")).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-z0-9]+", "_", norm.lower()).strip("_") or "nova_classe"
+    candidate = slug
+    suffix = 2
+    while candidate in existing_ids:
+        candidate = f"{slug}_{suffix}"
+        suffix += 1
+    return candidate
 
 
 def plan_query(
@@ -313,6 +326,8 @@ def analyze_map_print(
     screenshot_bytes: bytes,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
+    discussion_history: Optional[List[Dict[str, Any]]] = None,
+    followup_question: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Send the map screenshot ("print") + GEE spatial metadata to Gemini Vision.
@@ -354,6 +369,7 @@ Regras importantes:
 - Quando houver `top_clusters` do GEE ordenados por distância (`min_dist_m`), SEMPRE use `cluster_rank` correspondendo aos clusters mais próximos (ex: 1, 2, 3, 4) — NÃO ignore o #1 para escolher manchas distantes!
 - Só omita um cluster se ele claramente parecer ruído visual minúsculo; caso contrário mantenha a ordem real de proximidade.
 - Nunca invente coordenadas fora da área visível.
+- Quando `nova_pergunta_discussao` estiver presente no contexto, o usuário acabou de incluir uma nova classe no meio da discussão: sua `"answer"` e seus `"highlights"` DEVEM responder diretamente a `nova_pergunta_discussao` considerando TODAS as classes mapeadas, o resultado espacial atualizado do GEE, o novo print composto e o contexto recente da conversa.
 """
 
     context_payload: Dict[str, Any] = {
@@ -363,6 +379,14 @@ Regras importantes:
         "limites_viewport_w_s_e_n": viewport_bounds,
         "alvos_marcados": targets_info,
     }
+    if followup_question:
+        context_payload["nova_pergunta_discussao"] = str(followup_question).strip()
+        if discussion_history:
+            context_payload["historico_discussao_recente"] = [
+                {"role": t.get("role"), "text": t.get("text", "")}
+                for t in discussion_history[-8:]
+                if isinstance(t, dict)
+            ]
     if spatial_result:
         context_payload["resultado_espacial_gee"] = {
             "label": spatial_result.get("label"),
@@ -514,7 +538,7 @@ def discuss_result(
 
 Você tem acesso:
 - Ao PRINT do mapa (com as camadas, anéis de distância, ponto de referência e destaques numerados #1..#8).
-- À pergunta original, resposta inicial, métricas exatas do Google Earth Engine (contagens, áreas em ha, distâncias em metros, clusters e itens contados).
+- À pergunta original, resposta inicial, classes já mapeadas (`alvos_marcados`, cada uma com seu `target_id`), métricas exatas do Google Earth Engine (contagens, áreas em ha, distâncias em metros, clusters e itens contados).
 - Ao histórico recente da conversa.
 
 Regras:
@@ -522,6 +546,17 @@ Regras:
 2. Quando citar ilhas, manchas ou clusters específicos, mencione números reais (ex.: distância em m/km, área em ha, direção cardeal).
 3. Não invente dados que não estejam no contexto ou no conhecimento geográfico geral claramente sinalizado.
 4. Se sua resposta apontar ou focar em UM local/cluster/ilha específico (ex.: "Qual a maior ilha?", "Mostre o #2"), preencha `focus` com as coordenadas exatas para o mapa poder voar até lá; caso seja uma discussão geral, deixe `focus: null`.
+5. **Inclusão de NOVA classe no meio da discussão (`action`):**
+   - Se o usuário perguntar ou pedir para incluir/comparar uma **NOVA classe de cobertura ou feição geográfica** que AINDA NÃO está em `alvos_marcados` (ex.: o usuário estava discutindo `manguezal` e pergunta *"quais as praias mais próximas?"*, ou pede *"inclua áreas urbanas"*, *"onde há dunas perto disso?"*, *"compare com pastagens"*):
+     - NÃO tente adivinhar os pixels ou distâncias dessa nova classe apenas olhando o print.
+     - Em `"reply"`, explique de forma amigável que a nova classe ainda não foi mapeada no Earth Engine e convide o usuário a clicar no botão logo abaixo para marcar um ponto de exemplo dela no mapa (mantendo as classes anteriores e o histórico do chat).
+     - Preencha `"action"` com `"type": "add_target"`, definindo `new_target` (`id` em snake_case ASCII sem acentos, `label`, `prompt`, `color` distinto das cores já usadas em `alvos_marcados`, `suggested_window` 1/3/5, `suggested_percentile` 1..25) e, quando houver relação espacial com alguma classe existente, preencha `spatial_operation`.
+     - **Atenção rigorosa a `primary_target_id` vs `reference_target_id`:**
+       - `primary_target_id` é a classe que está sendo PROCURADA/RANQUEADA (o sujeito da pergunta). Ex.: em *"quais as praias mais próximas dos manguezais?"* (tendo `manguezal` em `alvos_marcados`), `primary_target_id` = `"praia"` e `reference_target_id` = `"manguezal"`.
+       - Já em *"quais os manguezais mais próximos de praias?"*, `primary_target_id` = `"manguezal"` e `reference_target_id` = `"praia"`.
+       - Use EXATAMENTE o `target_id` existente em `alvos_marcados` para a classe já mapeada.
+       - Tipos válidos para `spatial_operation.type`: `"nearest"`, `"farthest"`, `"overlap"`, `"compare"`, `"count"`.
+   - Para perguntas normais sobre os dados e classes JÁ mapeados no print/GEE, mantenha `"action": null`.
 
 Retorne EXCLUSIVAMENTE um JSON válido (sem markdown) no formato:
 {
@@ -531,6 +566,26 @@ Retorne EXCLUSIVAMENTE um JSON válido (sem markdown) no formato:
     "lon": -44.68895,
     "zoom": 13,
     "label": "Ilha do Araújo (134,4 ha)"
+  },
+  "action": null OU {
+    "type": "add_target",
+    "new_target": {
+      "id": "praia",
+      "label": "Praia",
+      "prompt": "Clique em um ponto sobre uma PRAIA no mapa.",
+      "color": "#ff6b35",
+      "suggested_window": 3,
+      "suggested_percentile": 5
+    },
+    "spatial_operation": null OU {
+      "type": "nearest",
+      "primary_target_id": "praia",
+      "reference_target_id": "manguezal",
+      "reference_point": null,
+      "max_distance_m": null,
+      "description": "Praias mais próximas dos manguezais mapeados"
+    },
+    "followup_question": "Quais as praias mais próximas dos manguezais?"
   }
 }
 """
@@ -559,9 +614,13 @@ Retorne EXCLUSIVAMENTE um JSON válido (sem markdown) no formato:
         "escopo": scope_label,
         "alvos_marcados": [
             {
+                "target_id": t.get("target_id"),
                 "label": t.get("label"),
+                "color": t.get("color"),
                 "lat": t.get("lat"),
                 "lon": t.get("lon"),
+                "n_positive": t.get("n_positive"),
+                "n_negative": t.get("n_negative"),
                 "summary": t.get("summary"),
             }
             for t in (targets_info or [])
@@ -616,5 +675,116 @@ Retorne EXCLUSIVAMENTE um JSON válido (sem markdown) no formato:
             "label": str(focus.get("label") or "Local citado"),
         }
 
-    return {"reply": reply, "focus": clean_focus}
+    clean_action = None
+    raw_action = parsed.get("action")
+    if (
+        isinstance(raw_action, dict)
+        and raw_action.get("type") == "add_target"
+        and isinstance(raw_action.get("new_target"), dict)
+    ):
+        raw_nt = raw_action["new_target"]
+        nt_label = str(raw_nt.get("label") or "").strip()
+        if nt_label:
+            existing_ids: Set[str] = {
+                str(t.get("target_id")).strip()
+                for t in (targets_info or [])
+                if isinstance(t, dict) and t.get("target_id")
+            }
+            raw_id = str(raw_nt.get("id") or "").strip()
+            new_id = _slugify_target_id(raw_id or nt_label, existing_ids)
+
+            raw_color = str(raw_nt.get("color") or "").strip()
+            nt_color = raw_color if re.match(r"^#[0-9a-fA-F]{6}$", raw_color) else "#ff6b35"
+
+            try:
+                raw_win = int(raw_nt.get("suggested_window") or 3)
+            except (TypeError, ValueError):
+                raw_win = 3
+            nt_win = raw_win if raw_win in (1, 3, 5) else 3
+
+            try:
+                raw_perc = int(raw_nt.get("suggested_percentile") or 5)
+            except (TypeError, ValueError):
+                raw_perc = 5
+            nt_perc = max(1, min(25, raw_perc))
+
+            nt_prompt = str(raw_nt.get("prompt") or "").strip() or (
+                f"Clique em um exemplo de {nt_label} no mapa."
+            )
+
+            clean_op = None
+            raw_op = raw_action.get("spatial_operation")
+            if isinstance(raw_op, dict):
+                op_type = str(raw_op.get("type") or "").strip().lower()
+                if op_type in {"nearest", "farthest", "overlap", "compare", "count"}:
+                    valid_ids = existing_ids | {new_id}
+
+                    def _remap_tid(val: Any) -> Optional[str]:
+                        s = str(val or "").strip()
+                        if not s:
+                            return None
+                        if raw_id and s == raw_id:
+                            return new_id
+                        return s
+
+                    prim_id = _remap_tid(raw_op.get("primary_target_id"))
+                    ref_id = _remap_tid(raw_op.get("reference_target_id"))
+                    raw_rp = raw_op.get("reference_point")
+                    clean_rp = None
+                    if (
+                        isinstance(raw_rp, dict)
+                        and raw_rp.get("lat") is not None
+                        and raw_rp.get("lon") is not None
+                    ):
+                        try:
+                            clean_rp = {
+                                "name": str(raw_rp.get("name") or "Referência"),
+                                "lat": float(raw_rp["lat"]),
+                                "lon": float(raw_rp["lon"]),
+                            }
+                        except (TypeError, ValueError):
+                            clean_rp = None
+
+                    max_dist_val = None
+                    if raw_op.get("max_distance_m") is not None:
+                        try:
+                            max_dist_val = float(raw_op["max_distance_m"])
+                        except (TypeError, ValueError):
+                            max_dist_val = None
+
+                    if prim_id in valid_ids:
+                        if op_type == "count":
+                            clean_op = {
+                                "type": "count",
+                                "primary_target_id": prim_id,
+                                "reference_target_id": None,
+                                "reference_point": clean_rp,
+                                "max_distance_m": max_dist_val,
+                                "description": str(raw_op.get("description") or "").strip(),
+                            }
+                        elif (ref_id in valid_ids and ref_id != prim_id) or clean_rp is not None:
+                            clean_op = {
+                                "type": op_type,
+                                "primary_target_id": prim_id,
+                                "reference_target_id": ref_id if (ref_id in valid_ids and ref_id != prim_id) else None,
+                                "reference_point": clean_rp,
+                                "max_distance_m": max_dist_val,
+                                "description": str(raw_op.get("description") or "").strip(),
+                            }
+
+            clean_action = {
+                "type": "add_target",
+                "new_target": {
+                    "id": new_id,
+                    "label": nt_label,
+                    "prompt": nt_prompt,
+                    "color": nt_color,
+                    "suggested_window": nt_win,
+                    "suggested_percentile": nt_perc,
+                },
+                "spatial_operation": clean_op,
+                "followup_question": str(raw_action.get("followup_question") or message).strip(),
+            }
+
+    return {"reply": reply, "focus": clean_focus, "action": clean_action}
 

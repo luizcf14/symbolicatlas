@@ -1,11 +1,55 @@
 /* Ask to the Map Anything — Frontend Controller */
 
 (() => {
-  const SESSION_ID = `sess_${Math.random().toString(36).slice(2, 10)}`;
+  const SESSION_ID =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? `sess_${crypto.randomUUID()}`
+      : `sess_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+
+  const OAUTH_STORAGE_KEY = "atma_gee_oauth";
+  const GEE_OAUTH_SCOPES = [
+    "openid",
+    "email",
+    "profile",
+    "https://www.googleapis.com/auth/earthengine",
+    "https://www.googleapis.com/auth/devstorage.read_only",
+    "https://www.googleapis.com/auth/cloudplatformprojects.readonly",
+  ].join(" ");
+
+  function loadStoredUserAuth() {
+    try {
+      const raw = sessionStorage.getItem(OAUTH_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.accessToken || !parsed.expiresAt) return null;
+      if (Date.now() >= Number(parsed.expiresAt) - 30000) {
+        sessionStorage.removeItem(OAUTH_STORAGE_KEY);
+        return null;
+      }
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  const storedAuth = loadStoredUserAuth();
 
   // State
   const state = {
     geeReady: false,
+    serverAuth: {
+      oauthClientId: "",
+      requireUserGeeAuth: false,
+      serverHasGeminiKey: false,
+    },
+    userAuth: {
+      accessToken: storedAuth?.accessToken || "",
+      expiresAt: storedAuth?.expiresAt || 0,
+      email: storedAuth?.email || "",
+      name: storedAuth?.name || "",
+    },
+    userProjects: [],
+    userProjectsLoaded: false,
     currentQuestion: "",
     plan: null,
     analysisScope: null,     // { mode: 'viewport'|'radius'|'bbox', center_lat, center_lon, radius_km, label }
@@ -13,10 +57,16 @@
     questionZoom: null,
     targetIndex: 0,
     markingActive: false,
-    markedTargets: [],       // [{ target_id, label, color, lon, lat, lado, perc, clusters, summary }]
+    markingPhase: null,      // 'pick_initial' | 'review' | null
+    sampleMode: "positive",  // 'positive' | 'negative'
+    refiningAfterAnswer: false,
+    draftTarget: null,       // { target_id, label, color, perc, samples: [{ lon, lat, lado, kind }] }
+    markedTargets: [],       // [{ target_id, label, color, lon, lat, lado, perc, samples, n_positive, n_negative, clusters, summary }]
+    sessionTargetIds: new Set(),
+    addingClassContext: null,// { previousPlan, newTargetId, newTargetLabel, followupQuestion, sourceAction }
     lastPrintPreview: null,
     lastAnalysisResponse: null,
-    chatHistory: [],         // [{ role: 'user'|'assistant', text, focus }]
+    chatHistory: [],         // [{ role: 'user'|'assistant', text, focus, action, addedClass }]
     currentSavedId: null,
     savedItems: [],
     layersRegistry: [],      // [{ id, name, color, leafletLayer, visible, opacity, isTile }]
@@ -55,6 +105,32 @@
   const markingColor = $("marking-color");
   const markingScope = $("marking-scope");
   const markingWindow = $("marking-window");
+  const roundPesoMos = $("round-peso-mos");
+  const roundPesoFm = $("round-peso-fm");
+  const roundPesoHarm = $("round-peso-harm");
+  const lblRoundMos = $("lbl-round-mos");
+  const lblRoundFm = $("lbl-round-fm");
+  const lblRoundHarm = $("lbl-round-harm");
+  const reviewToolbar = $("review-toolbar");
+  const reviewTargetTabs = $("review-target-tabs");
+  const btnModePos = $("btn-mode-pos");
+  const btnModeNeg = $("btn-mode-neg");
+  const cntPos = $("cnt-pos");
+  const cntNeg = $("cnt-neg");
+  const reviewPerc = $("review-perc");
+  const lblReviewPerc = $("lbl-review-perc");
+  const btnUndoSample = $("btn-undo-sample");
+  const btnResetSamples = $("btn-reset-samples");
+  const btnConfirmTarget = $("btn-confirm-target");
+  const btnRefineTargets = $("btn-refine-targets");
+  const btnAddClass = $("btn-add-class");
+  const addClassModal = $("add-class-modal");
+  const addClassForm = $("add-class-form");
+  const addClassLabel = $("add-class-label");
+  const addClassRelation = $("add-class-relation");
+  const addClassQuestion = $("add-class-question");
+  const closeAddClass = $("close-add-class");
+  const btnCancelAddClass = $("btn-cancel-add-class");
   const busyPill = $("busy-pill");
   const busyStage = $("busy-stage");
   const busyText = $("busy-text");
@@ -87,6 +163,18 @@
   const printPreviewImg = $("print-preview-img");
   const geeDot = $("gee-dot");
   const geeStatusText = $("gee-status-text");
+  const btnGoogleAuth = $("btn-google-auth");
+  const googleAuthText = $("google-auth-text");
+  const oauthSettingsBox = $("oauth-settings-box");
+  const oauthAccountStatus = $("oauth-account-status");
+  const btnSettingsGoogleLogin = $("btn-settings-google-login");
+  const btnSettingsGoogleLogout = $("btn-settings-google-logout");
+  const lblGeminiKeyHint = $("lbl-gemini-key-hint");
+  const lblGeeProjectHint = $("lbl-gee-project-hint");
+  const geeProjectPickerRow = $("gee-project-picker-row");
+  const cfgGeeProjectSelect = $("cfg-gee-project-select");
+  const btnRefreshProjects = $("btn-refresh-projects");
+  const geeProjectsHint = $("gee-projects-hint");
   const btnDebugBadge = $("btn-debug-badge");
   const toastEl = $("toast");
 
@@ -123,6 +211,7 @@
   const queryTileGroup = L.layerGroup().addTo(map);
   const scopeOverlayGroup = L.layerGroup().addTo(map);
   const targetMarkersGroup = L.layerGroup().addTo(map);
+  const targetMarkerGroups = new Map();
   const aiGeoJsonGroup = L.layerGroup().addTo(map);
 
   function getHighlightColor() {
@@ -197,10 +286,268 @@
     }
   }
 
+  function isUserTokenValid() {
+    return Boolean(
+      state.userAuth.accessToken &&
+        state.userAuth.expiresAt &&
+        Date.now() < Number(state.userAuth.expiresAt) - 30000
+    );
+  }
+
+  function saveUserAuth(auth) {
+    state.userAuth = {
+      accessToken: auth.accessToken || "",
+      expiresAt: Number(auth.expiresAt || 0),
+      email: auth.email || "",
+      name: auth.name || "",
+    };
+    try {
+      sessionStorage.setItem(OAUTH_STORAGE_KEY, JSON.stringify(state.userAuth));
+    } catch (_) {}
+    syncUserAuthUI();
+  }
+
+  function clearUserAuth() {
+    state.userAuth = { accessToken: "", expiresAt: 0, email: "", name: "" };
+    try {
+      sessionStorage.removeItem(OAUTH_STORAGE_KEY);
+    } catch (_) {}
+    syncUserAuthUI();
+  }
+
+  function syncUserAuthUI() {
+    const hasOAuth = Boolean(state.serverAuth.oauthClientId);
+    const loggedIn = isUserTokenValid();
+    btnGoogleAuth.classList.toggle("hidden", !hasOAuth);
+    oauthSettingsBox.classList.toggle("hidden", !hasOAuth);
+
+    if (hasOAuth) {
+      btnGoogleAuth.classList.toggle("signed-in", loggedIn);
+      if (loggedIn) {
+        googleAuthText.textContent = state.userAuth.email || state.userAuth.name || "Conta Google conectada";
+        oauthAccountStatus.textContent = `Conectado como ${state.userAuth.email || state.userAuth.name || "usuário Google"} (usando sua própria cota do Earth Engine).`;
+        btnSettingsGoogleLogin.textContent = "Trocar conta";
+        btnSettingsGoogleLogout.classList.remove("hidden");
+      } else {
+        googleAuthText.textContent = "Entrar com Google";
+        oauthAccountStatus.textContent = state.serverAuth.requireUserGeeAuth
+          ? "Login obrigatório: entre com sua conta Google Earth Engine para usar sua própria cota."
+          : "Opcional: entre com sua conta Google para usar sua própria cota e assets privados no GEE.";
+        btnSettingsGoogleLogin.textContent = "Entrar com Google";
+        btnSettingsGoogleLogout.classList.add("hidden");
+      }
+    }
+
+    if (lblGeminiKeyHint) {
+      lblGeminiKeyHint.textContent = state.serverAuth.serverHasGeminiKey
+        ? "(opcional se já estiver no .env)"
+        : "(obrigatória — sua chave paga pelo seu uso da Gemini)";
+    }
+    if (lblGeeProjectHint) {
+      lblGeeProjectHint.textContent = state.serverAuth.requireUserGeeAuth
+        ? "(obrigatório — projeto GCP da sua conta para faturamento/cota GEE)"
+        : "(opcional se já estiver no .env)";
+    }
+  }
+
+  function handleAuthError(errObj, statusCode = 0) {
+    if (statusCode !== 401 && !errObj?.auth_required && !errObj?.auth_expired) return;
+    if (errObj?.auth_expired) {
+      clearUserAuth();
+    } else {
+      syncUserAuthUI();
+    }
+    state.geeReady = false;
+    geeDot.className = "status-dot error";
+    geeStatusText.textContent = state.serverAuth.requireUserGeeAuth ? "Entrar no GEE" : "Configurar GEE";
+  }
+
+  function renderUserProjectsPicker(warning = "") {
+    if (!geeProjectPickerRow || !cfgGeeProjectSelect || !geeProjectsHint) return;
+    const projects = state.userProjects || [];
+    if (!isUserTokenValid()) {
+      geeProjectPickerRow.classList.add("hidden");
+      geeProjectsHint.classList.add("hidden");
+      return;
+    }
+
+    if (projects.length > 0) {
+      cfgGeeProjectSelect.innerHTML = "";
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Selecione um projeto da sua conta…";
+      cfgGeeProjectSelect.appendChild(placeholder);
+
+      for (const p of projects) {
+        const opt = document.createElement("option");
+        opt.value = p.projectId;
+        opt.textContent =
+          p.name && p.name !== p.projectId ? `${p.projectId} — ${p.name}` : p.projectId;
+        cfgGeeProjectSelect.appendChild(opt);
+      }
+
+      if (state.config.geeProject && projects.some((p) => p.projectId === state.config.geeProject)) {
+        cfgGeeProjectSelect.value = state.config.geeProject;
+      } else {
+        cfgGeeProjectSelect.value = "";
+      }
+
+      geeProjectPickerRow.classList.remove("hidden");
+      geeProjectsHint.textContent = `${projects.length} projeto(s) encontrado(s) na sua conta Google. Selecione um acima ou digite outro ID abaixo.`;
+      geeProjectsHint.classList.remove("hidden");
+    } else {
+      geeProjectPickerRow.classList.add("hidden");
+      if (warning) {
+        geeProjectsHint.textContent = warning;
+        geeProjectsHint.classList.remove("hidden");
+      } else {
+        geeProjectsHint.classList.add("hidden");
+      }
+    }
+  }
+
+  async function fetchUserGeeProjects({ force = false } = {}) {
+    if (!isUserTokenValid()) return [];
+    if (state.userProjectsLoaded && !force) {
+      renderUserProjectsPicker();
+      return state.userProjects;
+    }
+
+    if (geeProjectsHint) {
+      geeProjectsHint.textContent = "Buscando projetos GCP na sua conta Google…";
+      geeProjectsHint.classList.remove("hidden");
+    }
+
+    try {
+      const resp = await fetch("/api/gee/projects", { headers: getHeaders() });
+      const data = await resp.json().catch(() => ({ ok: false, projects: [] }));
+      if (!resp.ok || data.ok === false) {
+        handleAuthError(data, resp.status);
+        state.userProjects = [];
+        state.userProjectsLoaded = false;
+        renderUserProjectsPicker(data.error || "");
+        return [];
+      }
+      state.userProjects = Array.isArray(data.projects) ? data.projects : [];
+      state.userProjectsLoaded = true;
+      renderUserProjectsPicker(data.warning || "");
+      return state.userProjects;
+    } catch (_) {
+      state.userProjects = [];
+      state.userProjectsLoaded = true;
+      renderUserProjectsPicker(
+        "Não foi possível listar automaticamente seus projetos GCP — digite o Project ID abaixo."
+      );
+      return [];
+    }
+  }
+
+  let gisTokenClient = null;
+
+  async function signInWithGoogle() {
+    if (!state.serverAuth.oauthClientId) {
+      showToast("GOOGLE_OAUTH_CLIENT_ID não configurado no servidor.", true);
+      return;
+    }
+    if (!window.google?.accounts?.oauth2) {
+      showToast("Biblioteca Google Sign-In ainda carregando. Tente novamente em 1 segundo.", true);
+      return;
+    }
+
+    if (!gisTokenClient) {
+      gisTokenClient = window.google.accounts.oauth2.initTokenClient({
+        client_id: state.serverAuth.oauthClientId,
+        scope: GEE_OAUTH_SCOPES,
+        callback: async (tokenResp) => {
+          if (!tokenResp || tokenResp.error || !tokenResp.access_token) {
+            showToast(
+              tokenResp?.error_description || tokenResp?.error || "Login Google cancelado.",
+              true
+            );
+            return;
+          }
+          const expiresInSec = Number(tokenResp.expires_in || 3600);
+          const expiresAt = Date.now() + expiresInSec * 1000;
+          let email = "";
+          let name = "";
+          try {
+            const uiResp = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+              headers: { Authorization: `Bearer ${tokenResp.access_token}` },
+            });
+            if (uiResp.ok) {
+              const info = await uiResp.json();
+              email = info.email || "";
+              name = info.name || "";
+            }
+          } catch (_) {}
+
+          state.userProjects = [];
+          state.userProjectsLoaded = false;
+          saveUserAuth({
+            accessToken: tokenResp.access_token,
+            expiresAt,
+            email,
+            name,
+          });
+
+          if (state.config.geeProject) {
+            fetchUserGeeProjects({ force: true });
+            settingsModal.classList.add("hidden");
+            await initGEE();
+            return;
+          }
+
+          const projects = await fetchUserGeeProjects({ force: true });
+          if (projects.length === 1) {
+            const onlyId = projects[0].projectId;
+            state.config.geeProject = onlyId;
+            localStorage.setItem("atma_gee_project", onlyId);
+            showToast(`Conta conectada! Projeto ${onlyId} selecionado automaticamente.`);
+            settingsModal.classList.add("hidden");
+            await initGEE();
+            return;
+          }
+
+          openSettings();
+          if (projects.length > 1) {
+            $("cfg-gee-project").value = projects[0].projectId;
+            cfgGeeProjectSelect.value = projects[0].projectId;
+            cfgGeeProjectSelect?.focus();
+            showToast("Conta conectada! Escolha seu projeto GEE na lista e clique em Conectar.");
+          } else {
+            $("cfg-gee-project")?.focus();
+            showToast("Conta Google conectada! Informe seu GEE Cloud Project ID e clique em Conectar.");
+          }
+        },
+      });
+    }
+
+    gisTokenClient.requestAccessToken({ prompt: isUserTokenValid() ? "select_account" : "consent" });
+  }
+
+  function signOutGoogle() {
+    const tok = state.userAuth.accessToken;
+    state.userProjects = [];
+    state.userProjectsLoaded = false;
+    clearUserAuth();
+    renderUserProjectsPicker();
+    clearDynamicLayers();
+    state.geeReady = false;
+    geeDot.className = "status-dot error";
+    geeStatusText.textContent = state.serverAuth.requireUserGeeAuth ? "Entrar no GEE" : "Configurar GEE";
+    if (tok && window.google?.accounts?.oauth2?.revoke) {
+      try {
+        window.google.accounts.oauth2.revoke(tok, () => {});
+      } catch (_) {}
+    }
+    showToast("Sessão Google Earth Engine encerrada.");
+  }
+
   function getHeaders() {
     const h = { "Content-Type": "application/json" };
     if (state.config.geminiApiKey) h["X-Gemini-Api-Key"] = state.config.geminiApiKey;
     if (state.config.geeProject) h["X-Gee-Project"] = state.config.geeProject;
+    if (isUserTokenValid()) h["X-Gee-Access-Token"] = state.userAuth.accessToken;
     return h;
   }
 
@@ -212,6 +559,7 @@
     });
     const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
     if (!resp.ok || data.ok === false) {
+      handleAuthError(data, resp.status);
       throw new Error(data.error || `Erro HTTP ${resp.status}`);
     }
     return data;
@@ -228,6 +576,7 @@
     if (!ct.includes("application/x-ndjson") || !resp.body) {
       const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
       if (!resp.ok || data.ok === false) {
+        handleAuthError(data, resp.status);
         throw new Error(data.error || `Erro HTTP ${resp.status}`);
       }
       return data;
@@ -252,6 +601,7 @@
           onStatus(evt.message, evt.stage || "");
         }
       } else if (evt.type === "error") {
+        handleAuthError(evt, evt.auth_required ? 401 : 0);
         throw new Error(evt.error || "Erro durante o processamento.");
       } else if (evt.type === "result") {
         finalResult = evt;
@@ -304,7 +654,7 @@
   }
 
   // Layer registry management
-  function registerLayer({ id, name, color, leafletLayer, visible = true, opacity = 0.85, isTile = true, group = null, isDebug = false }) {
+  function registerLayer({ id, name, color, leafletLayer, visible = true, opacity = 0.85, isTile = true, group = null, isDebug = false, targetId = null }) {
     // Replace existing layer with same id
     const existingIdx = state.layersRegistry.findIndex((l) => l.id === id);
     if (existingIdx >= 0) {
@@ -322,7 +672,44 @@
       leafletLayer.setOpacity(opacity);
     }
 
-    state.layersRegistry.push({ id, name, color, leafletLayer, visible, opacity, isTile, group, isDebug });
+    state.layersRegistry.push({ id, name, color, leafletLayer, visible, opacity, isTile, group, isDebug, targetId });
+    renderLayersList();
+  }
+
+  function clearTargetLayers(targetId) {
+    if (!targetId) return;
+    const grp = targetMarkerGroups.get(targetId);
+    if (grp) {
+      targetMarkersGroup.removeLayer(grp);
+      targetMarkerGroups.delete(targetId);
+    }
+    const remaining = [];
+    for (const l of state.layersRegistry) {
+      if (l.targetId === targetId) {
+        if (l.group) l.group.removeLayer(l.leafletLayer);
+        else map.removeLayer(l.leafletLayer);
+      } else {
+        remaining.push(l);
+      }
+    }
+    state.layersRegistry = remaining;
+    renderLayersList();
+  }
+
+  function clearAnalysisOverlayLayers() {
+    aiGeoJsonGroup.clearLayers();
+    state.aiHighlightMarkers = [];
+    const overlayIds = new Set(["spatial_result", "spatial_gradient", "saved_snapshot", "ai_highlights", "counted_points"]);
+    const remaining = [];
+    for (const l of state.layersRegistry) {
+      if (overlayIds.has(l.id) || l.id.startsWith("debug_island_")) {
+        if (l.group) l.group.removeLayer(l.leafletLayer);
+        else map.removeLayer(l.leafletLayer);
+      } else {
+        remaining.push(l);
+      }
+    }
+    state.layersRegistry = remaining;
     renderLayersList();
   }
 
@@ -345,6 +732,7 @@
     queryTileGroup.clearLayers();
     scopeOverlayGroup.clearLayers();
     targetMarkersGroup.clearLayers();
+    targetMarkerGroups.clear();
     aiGeoJsonGroup.clearLayers();
     state.aiHighlightMarkers = [];
     state.layersRegistry = state.layersRegistry.filter((l) => l.id.startsWith("base_"));
@@ -562,15 +950,113 @@
     } catch (err) {
       state.geeReady = false;
       geeDot.className = "status-dot error";
-      geeStatusText.textContent = "Configurar GEE";
+      geeStatusText.textContent =
+        state.serverAuth.requireUserGeeAuth && !isUserTokenValid() ? "Entrar no GEE" : "Configurar GEE";
       showToast(err.message, true);
     } finally {
       setBusy(false);
     }
   }
 
-  // Target marking workflow
-  function enterMarkingStep(index) {
+  // Target marking & Human-in-the-Loop (HITL) review workflow
+  function getDefaultRoundWeights() {
+    return {
+      peso_mos: Number(state.config.peso_mos),
+      peso_fm: Number(state.config.peso_fm),
+      peso_harm: Number(state.config.peso_harm),
+    };
+  }
+
+  function syncRoundWeightsUI(weights) {
+    const w = weights || getDefaultRoundWeights();
+    const wMos = Math.max(0, Number(w.peso_mos ?? 0));
+    const wFm = Math.max(0, Number(w.peso_fm ?? 0));
+    const wHarm = Math.max(0, Number(w.peso_harm ?? 0));
+    roundPesoMos.value = String(wMos);
+    roundPesoFm.value = String(wFm);
+    roundPesoHarm.value = String(wHarm);
+    const total = wMos + wFm + wHarm;
+    lblRoundMos.textContent = total > 0 ? `${Math.round((wMos / total) * 100)}%` : "0%";
+    lblRoundFm.textContent = total > 0 ? `${Math.round((wFm / total) * 100)}%` : "0%";
+    lblRoundHarm.textContent = total > 0 ? `${Math.round((wHarm / total) * 100)}%` : "0%";
+  }
+
+  function syncMarkingBannerUI() {
+    const targets = state.plan?.targets || [];
+    const t = targets[state.targetIndex];
+    const draft = state.draftTarget;
+    const isReview = state.markingPhase === "review" && draft;
+    const isNegMode = isReview && state.sampleMode === "negative";
+
+    markingBanner.classList.toggle("negative-mode", isNegMode);
+    mapEl.classList.toggle("negative-mode", isNegMode);
+    reviewToolbar.classList.toggle("hidden", !isReview);
+
+    if (!t || !draft) return;
+
+    syncRoundWeightsUI(draft.weights);
+
+    const samples = draft.samples || [];
+    const posCount = samples.filter((s) => s.kind !== "negative").length;
+    const negCount = samples.filter((s) => s.kind === "negative").length;
+
+    cntPos.textContent = String(posCount);
+    cntNeg.textContent = String(negCount);
+    btnModePos.classList.toggle("active", state.sampleMode === "positive");
+    btnModeNeg.classList.toggle("active", state.sampleMode === "negative");
+
+    const curPerc = Number(draft.perc) || state.config.perc;
+    reviewPerc.value = String(curPerc);
+    lblReviewPerc.textContent = `${curPerc}%`;
+
+    if (state.markingPhase === "pick_initial") {
+      markingStep.textContent = state.addingClassContext
+        ? `Nova classe · ${t.label}`
+        : `Passo ${state.targetIndex + 1} de ${targets.length} · ${t.label}`;
+      markingPrompt.textContent = t.prompt;
+    } else if (isReview) {
+      markingStep.textContent = state.refiningAfterAnswer
+        ? `Refinar alvo · ${t.label}`
+        : state.addingClassContext
+          ? `Nova classe · Revisar ${t.label}`
+          : `Passo ${state.targetIndex + 1} de ${targets.length} · Revisar ${t.label}`;
+      markingPrompt.textContent =
+        state.sampleMode === "negative"
+          ? "Clique sobre falsos positivos no mapa para EXCLUIR (− Não-classe) ou confirme quando estiver bom."
+          : "Confira os pixels selecionados. Clique para adicionar amostras (+ Classe), troque para − Não-classe ou ajuste o Top %.";
+      btnResetSamples.textContent = samples.length > 1 ? "Limpar extras" : "Reescolher";
+      btnUndoSample.disabled = samples.length === 0;
+      btnConfirmTarget.disabled = posCount === 0;
+      btnConfirmTarget.textContent = state.addingClassContext
+        ? "Confirmar e responder no chat"
+        : state.refiningAfterAnswer
+          ? "Reanalisar com IA"
+          : state.targetIndex + 1 < targets.length
+            ? "Confirmar e próximo alvo"
+            : "Confirmar e analisar com IA";
+    }
+
+    // Target switcher tabs when refining a multi-target question after AI answer
+    reviewTargetTabs.innerHTML = "";
+    if (isReview && state.refiningAfterAnswer && targets.length > 1) {
+      targets.forEach((tgt, idx) => {
+        const tab = document.createElement("button");
+        tab.type = "button";
+        tab.className = `review-target-tab${idx === state.targetIndex ? " active" : ""}`;
+        const savedT = state.markedTargets.find((m) => m.target_id === tgt.id);
+        const nPos = savedT?.n_positive ?? (savedT?.samples ? savedT.samples.filter((s) => s.kind !== "negative").length : 1);
+        const nNeg = savedT?.n_negative ?? (savedT?.samples ? savedT.samples.filter((s) => s.kind === "negative").length : 0);
+        tab.innerHTML = `<span class="layer-swatch" style="background:${tgt.color || "#00e5a0"}"></span><span>${escapeHtml(tgt.label)} (${nPos}+${nNeg ? `, ${nNeg}−` : ""})</span>`;
+        tab.addEventListener("click", () => enterMarkingStep(idx, { forceReview: true }));
+        reviewTargetTabs.appendChild(tab);
+      });
+      reviewTargetTabs.classList.remove("hidden");
+    } else {
+      reviewTargetTabs.classList.add("hidden");
+    }
+  }
+
+  function enterMarkingStep(index, { forceReview = false } = {}) {
     const targets = state.plan?.targets || [];
     if (index >= targets.length) {
       exitMarkingMode();
@@ -580,30 +1066,69 @@
 
     state.targetIndex = index;
     state.markingActive = true;
+    state.sampleMode = "positive";
     const t = targets[index];
 
-    // Apply user's preferred default target color for Classe 1 / Classe 2 if available
-    if (index === 0 && state.config.target1_color) t.color = state.config.target1_color;
-    else if (index === 1 && state.config.target2_color) t.color = state.config.target2_color;
+    // Apply user's preferred default target color for Classe 1 / Classe 2 on initial flow
+    if (!state.addingClassContext) {
+      if (index === 0 && state.config.target1_color) t.color = state.config.target1_color;
+      else if (index === 1 && state.config.target2_color) t.color = state.config.target2_color;
+    }
 
     const chosenColor = /^#[0-9a-fA-F]{6}$/.test(t.color || "") ? t.color : "#00e5a0";
     t.color = chosenColor;
-    markingColor.value = chosenColor;
-    markingDot.style.background = chosenColor;
-    markingDot.style.boxShadow = `0 0 0 4px ${chosenColor}44`;
-    markingStep.textContent = `Passo ${index + 1} de ${targets.length} · ${t.label}`;
-    markingStep.style.color = chosenColor;
-    markingPrompt.textContent = t.prompt;
+
+    const existing = state.markedTargets.find((m) => m.target_id === t.id);
+    if ((forceReview || state.refiningAfterAnswer) && existing) {
+      const existingSamples =
+        Array.isArray(existing.samples) && existing.samples.length
+          ? existing.samples.map((s) => ({
+              lon: s.lon,
+              lat: s.lat,
+              lado: s.lado || existing.lado || t.suggested_window || 3,
+              kind: s.kind || "positive",
+            }))
+          : [{ lon: existing.lon, lat: existing.lat, lado: existing.lado || 3, kind: "positive" }];
+      state.draftTarget = {
+        target_id: existing.target_id,
+        label: existing.label,
+        color: existing.color || chosenColor,
+        perc: existing.perc || t.suggested_percentile || state.config.perc,
+        weights: existing.weights ? { ...existing.weights } : getDefaultRoundWeights(),
+        samples: existingSamples,
+      };
+      state.markingPhase = "review";
+    } else {
+      state.draftTarget = {
+        target_id: t.id,
+        label: t.label,
+        color: chosenColor,
+        perc: t.suggested_percentile || state.config.perc,
+        weights: getDefaultRoundWeights(),
+        samples: [],
+      };
+      state.markingPhase = "pick_initial";
+    }
+
+    markingColor.value = state.draftTarget.color;
+    markingDot.style.background = state.draftTarget.color;
+    markingDot.style.boxShadow = `0 0 0 4px ${state.draftTarget.color}44`;
+    markingStep.style.color = state.draftTarget.color;
     markingWindow.value = String(t.suggested_window || 3);
 
+    syncMarkingBannerUI();
     markingBanner.classList.remove("hidden");
     mapEl.classList.add("marking-mode");
   }
 
   function exitMarkingMode() {
     state.markingActive = false;
+    state.markingPhase = null;
+    state.sampleMode = "positive";
     markingBanner.classList.add("hidden");
+    markingBanner.classList.remove("negative-mode");
     mapEl.classList.remove("marking-mode");
+    mapEl.classList.remove("negative-mode");
   }
 
   // Step 1: User asks a question
@@ -622,6 +1147,10 @@
     state.questionBounds = null;
     state.questionZoom = null;
     state.markedTargets = [];
+    state.sessionTargetIds.clear();
+    state.addingClassContext = null;
+    state.draftTarget = null;
+    state.refiningAfterAnswer = false;
     state.lastPrintPreview = null;
     state.chatHistory = [];
     exampleChips.classList.add("hidden");
@@ -678,25 +1207,52 @@
   }
 
   function registerTargetLayers(r) {
-    // Drop marker + exact sample window rectangle
-    const pinIcon = L.divIcon({
-      className: "",
-      html: `<div class="target-pin" style="background:${r.color}"></div>`,
-      iconSize: [18, 18],
-      iconAnchor: [9, 9],
-    });
-    L.marker([r.lat, r.lon], { icon: pinIcon })
-      .bindPopup(`<strong>Alvo: ${escapeHtml(r.label)}</strong><br>${escapeHtml(r.summary)}`)
-      .addTo(targetMarkersGroup);
+    clearTargetLayers(r.target_id);
+    const markerGroup = L.layerGroup().addTo(targetMarkersGroup);
+    targetMarkerGroups.set(r.target_id, markerGroup);
 
-    if (r.target_box) {
-      L.rectangle(r.target_box, {
-        color: "#ffffff",
-        weight: 2,
-        fillColor: r.color,
-        fillOpacity: 0.35,
-      }).addTo(targetMarkersGroup);
-    }
+    const samples =
+      Array.isArray(r.samples) && r.samples.length
+        ? r.samples
+        : [{ lon: r.lon, lat: r.lat, lado: r.lado, kind: "positive", box: r.target_box }];
+
+    samples.forEach((s, idx) => {
+      const isNeg = s.kind === "negative";
+      const pinIcon = L.divIcon({
+        className: "",
+        html: `<div class="target-pin ${isNeg ? "neg" : "pos"}" style="background:${isNeg ? "#ef4444" : r.color}">${isNeg ? "&minus;" : "+"}</div>`,
+        iconSize: [20, 20],
+        iconAnchor: [10, 10],
+      });
+      L.marker([s.lat, s.lon], { icon: pinIcon })
+        .bindPopup(
+          `<strong>${isNeg ? "Não-classe (−)" : "Alvo (+)"}: ${escapeHtml(r.label)}</strong>` +
+            `<br>Amostra #${idx + 1} (${s.lado || r.lado}×${s.lado || r.lado} px)` +
+            `<br>${escapeHtml(r.summary)}`
+        )
+        .addTo(markerGroup);
+
+      const box = s.box || (idx === 0 ? r.target_box : null);
+      if (box) {
+        L.rectangle(
+          box,
+          isNeg
+            ? {
+                color: "#fecdd3",
+                weight: 1.8,
+                dashArray: "4 3",
+                fillColor: "#ef4444",
+                fillOpacity: 0.25,
+              }
+            : {
+                color: "#ffffff",
+                weight: 2,
+                fillColor: r.color,
+                fillOpacity: 0.35,
+              }
+        ).addTo(markerGroup);
+      }
+    });
 
     // Per-source debug distance & normalized/percentile layers
     if (Array.isArray(r.debug_layers)) {
@@ -718,6 +1274,7 @@
           isTile: true,
           group: queryTileGroup,
           isDebug: true,
+          targetId: r.target_id,
         });
       }
     }
@@ -739,6 +1296,7 @@
         isTile: true,
         group: queryTileGroup,
         isDebug: true,
+        targetId: r.target_id,
       });
     }
 
@@ -759,6 +1317,7 @@
         isTile: true,
         group: queryTileGroup,
         isDebug: false,
+        targetId: r.target_id,
       });
     }
 
@@ -767,26 +1326,19 @@
     }
   }
 
-  // Step 2: User clicks a point on the map to mark the current target
-  map.on("click", async (evt) => {
-    if (!state.markingActive || !state.plan) return;
-
-    const target = state.plan.targets[state.targetIndex];
-    if (!target) return;
-
-    const lat = evt.latlng.lat;
-    const lon = evt.latlng.lng;
-    const lado = Number(markingWindow.value) || target.suggested_window || 3;
-    const perc = target.suggested_percentile || state.config.perc;
-    target.color = markingColor.value || target.color || "#00e5a0";
-
-    // Pause marking while computing
-    state.markingActive = false;
-    mapEl.classList.remove("marking-mode");
-    markingBanner.classList.add("hidden");
-    setBusy(true, `Calculando minimalDistance para "${target.label}" no Earth Engine…`, {
-      stage: "Earth Engine",
-    });
+  async function computeAndPreviewDraftTarget(draft, prevSamples = null) {
+    if (!draft || !draft.samples || !draft.samples.length) return false;
+    const roundWeights = draft.weights || getDefaultRoundWeights();
+    const wSum =
+      Number(roundWeights.peso_mos ?? 0) +
+      Number(roundWeights.peso_fm ?? 0) +
+      Number(roundWeights.peso_harm ?? 0);
+    if (wSum <= 0) {
+      if (prevSamples) draft.samples = prevSamples;
+      showToast("Defina ao menos um peso maior que zero (Espectro, Contexto Espacial ou Contexto Temporal).", true);
+      return false;
+    }
+    const firstPos = draft.samples.find((s) => s.kind !== "negative") || draft.samples[0];
 
     // Lock the question's initial bounds on the first target click (when in viewport mode)
     if (!state.questionBounds) {
@@ -794,26 +1346,34 @@
       state.questionZoom = map.getZoom();
     }
 
+    state.markingActive = false;
+    mapEl.classList.remove("marking-mode", "negative-mode");
+    markingBanner.classList.add("hidden");
+    setBusy(true, `Calculando minimalDistance para "${draft.label}" no Earth Engine…`, {
+      stage: "Earth Engine",
+    });
+
     try {
       const res = await apiPostStream(
         "/api/target/compute",
         {
           session_id: SESSION_ID,
-          target_id: target.id,
-          label: target.label,
-          color: target.color,
-          lon,
-          lat,
+          target_id: draft.target_id,
+          label: draft.label,
+          color: draft.color,
+          lon: firstPos.lon,
+          lat: firstPos.lat,
+          samples: draft.samples,
           bounds: state.questionBounds,
           zoom: state.questionZoom ?? map.getZoom(),
           analysis_scope: state.analysisScope,
           params: {
             ano: state.config.ano,
-            lado,
-            perc,
-            peso_fm: state.config.peso_fm,
-            peso_mos: state.config.peso_mos,
-            peso_harm: state.config.peso_harm,
+            lado: firstPos.lado || Number(markingWindow.value) || 3,
+            perc: draft.perc || state.config.perc,
+            peso_fm: roundWeights.peso_fm,
+            peso_mos: roundWeights.peso_mos,
+            peso_harm: roundWeights.peso_harm,
             metrica: state.config.metrica,
             normalizacao: state.config.normalizacao,
             regra: state.config.regra,
@@ -825,9 +1385,24 @@
       );
 
       const r = res.result;
+      if (Array.isArray(res.session_target_ids)) {
+        state.sessionTargetIds = new Set(res.session_target_ids);
+      } else {
+        state.sessionTargetIds.add(r.target_id);
+      }
       registerTargetLayers(r);
 
-      // Save target info (replace if recomputing same target)
+      draft.samples = (r.samples || []).map((s) => ({
+        lon: s.lon,
+        lat: s.lat,
+        lado: s.lado,
+        kind: s.kind,
+      }));
+      draft.perc = r.perc;
+      draft.color = r.color;
+      draft.weights = { ...roundWeights };
+
+      // Save or update target record
       const idxExisting = state.markedTargets.findIndex((t) => t.target_id === r.target_id);
       const targetRecord = {
         target_id: r.target_id,
@@ -837,6 +1412,10 @@
         lat: r.lat,
         lado: r.lado,
         perc: r.perc,
+        weights: { ...roundWeights },
+        samples: draft.samples,
+        n_positive: r.n_positive ?? draft.samples.filter((s) => s.kind !== "negative").length,
+        n_negative: r.n_negative ?? draft.samples.filter((s) => s.kind === "negative").length,
         clusters: r.clusters,
         summary: r.summary,
         debug_info: r.debug_info || null,
@@ -844,27 +1423,293 @@
       if (idxExisting >= 0) state.markedTargets[idxExisting] = targetRecord;
       else state.markedTargets.push(targetRecord);
 
-      showToast(`${r.label} mapeado! (${r.clusters?.length || 0} manchas principais)`);
+      state.markingPhase = "review";
+      state.markingActive = true;
 
-      // Proceed to next target or final analysis
-      const nextIdx = state.targetIndex + 1;
-      if (nextIdx >= (state.plan?.targets || []).length) {
-        exitMarkingMode();
-        await runFinalAnalysis();
+      if ((r.clusters?.length || 0) === 0 && (r.n_negative || 0) > 0) {
+        showToast(
+          "Atenção: 0 manchas restantes após exclusões — ajuste o Top % ou clique em Desfazer.",
+          true
+        );
       } else {
-        setBusy(false);
-        enterMarkingStep(nextIdx);
+        const sampleTag =
+          r.n_positive > 1 || r.n_negative > 0
+            ? `${r.n_positive} +, ${r.n_negative} − · `
+            : "";
+        showToast(
+          `${r.label} atualizado (${sampleTag}${r.clusters?.length || 0} manchas). Valide no mapa e clique em Confirmar.`
+        );
       }
+
+      syncMarkingBannerUI();
+      markingBanner.classList.remove("hidden");
+      mapEl.classList.add("marking-mode");
+      return true;
     } catch (err) {
-      setBusy(false);
+      if (prevSamples) {
+        draft.samples = prevSamples;
+      }
       showToast(err.message, true);
-      // Let user click again on a valid pixel
-      enterMarkingStep(state.targetIndex);
+      state.markingActive = true;
+      syncMarkingBannerUI();
+      markingBanner.classList.remove("hidden");
+      mapEl.classList.add("marking-mode");
+      return false;
+    } finally {
+      setBusy(false);
     }
+  }
+
+  // Step 2: User clicks a point on the map to add initial or HITL (+ / −) sample
+  map.on("click", async (evt) => {
+    if (!state.markingActive || !state.plan || !state.draftTarget) return;
+
+    const lado = Number(markingWindow.value) || state.plan.targets[state.targetIndex]?.suggested_window || 3;
+    const kind = state.markingPhase === "pick_initial" ? "positive" : state.sampleMode;
+    const prevSamples = state.draftTarget.samples.map((s) => ({ ...s }));
+    state.draftTarget.color = markingColor.value || state.draftTarget.color || "#00e5a0";
+    state.draftTarget.samples.push({
+      lon: evt.latlng.lng,
+      lat: evt.latlng.lat,
+      lado,
+      kind,
+    });
+
+    await computeAndPreviewDraftTarget(state.draftTarget, prevSamples);
   });
 
+  function slugifyTargetId(rawLabel) {
+    const existing = new Set([
+      ...state.markedTargets.map((t) => String(t.target_id || "")),
+      ...((state.plan?.targets || []).map((t) => String(t.id || ""))),
+    ]);
+    const base =
+      String(rawLabel || "")
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "") || "nova_classe";
+    let candidate = base;
+    let suffix = 2;
+    while (existing.has(candidate)) {
+      candidate = `${base}_${suffix}`;
+      suffix += 1;
+    }
+    return candidate;
+  }
+
+  function pickDistinctTargetColor(preferred) {
+    const used = new Set(
+      state.markedTargets.map((t) => String(t.color || "").toLowerCase()).filter(Boolean)
+    );
+    if (preferred && /^#[0-9a-fA-F]{6}$/.test(preferred) && !used.has(preferred.toLowerCase())) {
+      return preferred;
+    }
+    const palette = [
+      state.config.target1_color,
+      state.config.target2_color,
+      "#38bdf8",
+      "#facc15",
+      "#e879f9",
+      "#fb7185",
+      "#2dd4bf",
+    ].filter((c) => c && /^#[0-9a-fA-F]{6}$/.test(c));
+    for (const c of palette) {
+      if (!used.has(c.toLowerCase())) return c;
+    }
+    return "#38bdf8";
+  }
+
+  async function ensureSessionTargetsReady() {
+    if (!state.markedTargets.length) return;
+    const missing = state.markedTargets.filter(
+      (t) => t && t.target_id && !state.sessionTargetIds.has(t.target_id)
+    );
+    if (!missing.length) return;
+
+    const bounds = state.questionBounds || getViewportBounds();
+    const zoom = state.questionZoom ?? map.getZoom();
+
+    for (let i = 0; i < missing.length; i++) {
+      const t = missing[i];
+      const samples =
+        Array.isArray(t.samples) && t.samples.length
+          ? t.samples
+          : t.lon != null && t.lat != null
+            ? [{ lon: t.lon, lat: t.lat, lado: t.lado || 3, kind: "positive" }]
+            : [];
+      const firstPos = samples.find((s) => s.kind !== "negative") || samples[0];
+      if (!firstPos || firstPos.lon == null || firstPos.lat == null) continue;
+
+      setBusy(
+        true,
+        `Reconstruindo classe anterior "${t.label}" no Earth Engine (${i + 1}/${missing.length})…`,
+        { stage: "Earth Engine" }
+      );
+      const res = await apiPostStream(
+        "/api/target/compute",
+        {
+          session_id: SESSION_ID,
+          target_id: t.target_id,
+          label: t.label,
+          color: t.color || "#00e5a0",
+          lon: firstPos.lon,
+          lat: firstPos.lat,
+          samples,
+          bounds,
+          zoom,
+          analysis_scope: state.analysisScope,
+          params: {
+            ano: state.config.ano,
+            lado: t.lado || firstPos.lado || 3,
+            perc: t.perc || state.config.perc,
+            peso_fm: t.weights?.peso_fm ?? state.config.peso_fm,
+            peso_mos: t.weights?.peso_mos ?? state.config.peso_mos,
+            peso_harm: t.weights?.peso_harm ?? state.config.peso_harm,
+            metrica: state.config.metrica,
+            normalizacao: state.config.normalizacao,
+            regra: state.config.regra,
+            suavizar: state.config.suavizar,
+            debug: state.config.debug,
+          },
+        },
+        (msg, stage) => setBusy(true, msg, { stage: stage || "Earth Engine" })
+      );
+      const r = res.result;
+      if (Array.isArray(res.session_target_ids)) {
+        state.sessionTargetIds = new Set(res.session_target_ids);
+      } else {
+        state.sessionTargetIds.add(r.target_id);
+      }
+      registerTargetLayers(r);
+      const idx = state.markedTargets.findIndex((m) => m.target_id === r.target_id);
+      if (idx >= 0) {
+        state.markedTargets[idx] = {
+          ...state.markedTargets[idx],
+          samples: r.samples || samples,
+          n_positive: r.n_positive ?? samples.filter((s) => s.kind !== "negative").length,
+          n_negative: r.n_negative ?? samples.filter((s) => s.kind === "negative").length,
+          perc: r.perc,
+          clusters: r.clusters,
+          summary: r.summary,
+          debug_info: r.debug_info || null,
+        };
+      }
+    }
+  }
+
+  function startAddClassWorkflow({ target, spatialOperation = null, followupQuestion = "", sourceAction = null }) {
+    if (!state.geeReady) {
+      showToast("Conecte o Google Earth Engine primeiro (clique em 'Configurar GEE').", true);
+      openSettings();
+      return;
+    }
+    if (!target || !String(target.label || "").trim()) return;
+
+    const previousPlan = state.plan ? JSON.parse(JSON.stringify(state.plan)) : null;
+    if (!state.plan) {
+      state.plan = {
+        summary: state.currentQuestion || "Análise no mapa",
+        targets: state.markedTargets.map((m) => ({
+          id: m.target_id,
+          label: m.label,
+          prompt: `Clique em um exemplo de ${m.label} no mapa.`,
+          color: m.color || "#00e5a0",
+          suggested_window: m.lado || 3,
+          suggested_percentile: m.perc || state.config.perc,
+        })),
+        spatial_operation: null,
+      };
+    } else if (!Array.isArray(state.plan.targets)) {
+      state.plan.targets = [];
+    }
+
+    const rawId = String(target.id || "").trim();
+    const cleanId = slugifyTargetId(rawId || target.label);
+    const chosenColor = pickDistinctTargetColor(target.color);
+
+    let normalizedOp = spatialOperation ? JSON.parse(JSON.stringify(spatialOperation)) : null;
+    if (normalizedOp && rawId && rawId !== cleanId) {
+      if (normalizedOp.primary_target_id === rawId) normalizedOp.primary_target_id = cleanId;
+      if (normalizedOp.reference_target_id === rawId) normalizedOp.reference_target_id = cleanId;
+    }
+
+    state.plan.targets.push({
+      id: cleanId,
+      label: String(target.label).trim(),
+      prompt: String(target.prompt || "").trim() || `Clique em um exemplo de ${target.label} no mapa.`,
+      color: chosenColor,
+      suggested_window: Number(target.suggested_window) || 3,
+      suggested_percentile: Number(target.suggested_percentile) || state.config.perc,
+    });
+    state.plan.spatial_operation = normalizedOp;
+
+    state.addingClassContext = {
+      previousPlan,
+      newTargetId: cleanId,
+      newTargetLabel: String(target.label).trim(),
+      followupQuestion: String(followupQuestion || "").trim(),
+      sourceAction: sourceAction || null,
+    };
+
+    state.refiningAfterAnswer = false;
+    answerCard.classList.add("hidden");
+    btnReopenAnswer.classList.add("hidden");
+    clearAnalysisOverlayLayers();
+    enterMarkingStep(state.plan.targets.length - 1);
+    showToast(`Clique em um exemplo de "${target.label}" no mapa (as classes anteriores serão mantidas).`);
+  }
+
+  function openAddClassModal() {
+    if (!state.lastAnalysisResponse) return;
+    addClassLabel.value = "";
+    addClassQuestion.value = "";
+    addClassRelation.innerHTML = "";
+
+    const optNone = document.createElement("option");
+    optNone.value = "none";
+    optNone.textContent = "Apenas adicionar a nova classe ao mapa e à discussão";
+    addClassRelation.appendChild(optNone);
+
+    for (const t of state.markedTargets) {
+      if (!t?.target_id) continue;
+      const lbl = t.label || t.target_id;
+      const pairs = [
+        [`new_nearest:${t.target_id}`, `Nova classe mais próxima de "${lbl}"`],
+        [`existing_nearest:${t.target_id}`, `"${lbl}" mais próximo da nova classe`],
+        [`overlap:${t.target_id}`, `Sobreposição entre nova classe e "${lbl}"`],
+        [`compare:${t.target_id}`, `Comparar distância até "${lbl}"`],
+      ];
+      for (const [val, txt] of pairs) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = txt;
+        addClassRelation.appendChild(opt);
+      }
+    }
+
+    const optCount = document.createElement("option");
+    optCount.value = "count";
+    optCount.textContent = "Contar ocorrências da nova classe no escopo";
+    addClassRelation.appendChild(optCount);
+
+    if (state.markedTargets[0]?.target_id) {
+      addClassRelation.value = `new_nearest:${state.markedTargets[0].target_id}`;
+    }
+
+    addClassModal.classList.remove("hidden");
+    setTimeout(() => addClassLabel.focus(), 30);
+  }
+
   // Step 3: Hybrid GEE Spatial Analysis + Print + Gemini Vision -> Final Layer
-  async function runFinalAnalysis() {
+  async function runFinalAnalysis(options = {}) {
+    const {
+      preserveDiscussion = false,
+      followupQuestion = "",
+      addedTargetLabel = "",
+      sourceAction = null,
+    } = options;
     const opType = state.plan?.spatial_operation?.type || "";
     const isCount = opType === "count" || opType === "count_islands";
     const isMulti = Boolean(state.plan?.spatial_operation);
@@ -879,23 +1724,35 @@
     );
 
     try {
+      if (state.markedTargets.length > 0) {
+        await ensureSessionTargetsReady();
+      }
+
       const activeBounds = state.questionBounds || getViewportBounds();
       const activeZoom = state.questionZoom ?? map.getZoom();
+      const payload = {
+        session_id: SESSION_ID,
+        question: state.currentQuestion,
+        plan: state.plan,
+        targets_info: state.markedTargets,
+        bounds: activeBounds,
+        zoom: activeZoom,
+        ano: state.config.ano,
+        proximity_pct: state.config.proximity_pct,
+        analysis_scope: state.analysisScope,
+        highlight_color: getHighlightColor(),
+        debug: state.config.debug,
+      };
+      if (preserveDiscussion) {
+        if (followupQuestion) payload.followup_question = followupQuestion;
+        payload.discussion_history = state.chatHistory
+          .slice(-10)
+          .map((m) => ({ role: m.role, text: m.text || "" }));
+      }
+
       const res = await apiPostStream(
         "/api/analyze",
-        {
-          session_id: SESSION_ID,
-          question: state.currentQuestion,
-          plan: state.plan,
-          targets_info: state.markedTargets,
-          bounds: activeBounds,
-          zoom: activeZoom,
-          ano: state.config.ano,
-          proximity_pct: state.config.proximity_pct,
-          analysis_scope: state.analysisScope,
-          highlight_color: getHighlightColor(),
-          debug: state.config.debug,
-        },
+        payload,
         (msg, stage) => setBusy(true, msg, { stage: stage || "Processando" })
       );
 
@@ -990,13 +1847,51 @@
       renderCountedPointsLayer(res.spatial_result, res.spatial_result?.color || getHighlightColor());
       renderAiHighlightsLayer(res.analysis?.geojson, res.spatial_result?.color || getHighlightColor());
 
-      // 3. Populate sleek Answer Card
+      // 3. Populate sleek Answer Card (preserving ongoing chat when adding a class mid-discussion)
       state.lastPrintPreview = res.print_preview || null;
       state.lastAnalysisResponse = res;
-      state.chatHistory = [];
       state.currentSavedId = null;
       btnSaveAnalysis.textContent = "Salvar";
-      renderAnswerCard(res);
+
+      if (preserveDiscussion) {
+        if (sourceAction) sourceAction._completed = true;
+        if (followupQuestion) {
+          const lastUser = [...state.chatHistory].reverse().find((m) => m.role === "user");
+          const lastMsg = state.chatHistory[state.chatHistory.length - 1];
+          const alreadyAskedRecently =
+            lastUser &&
+            lastUser.text === followupQuestion &&
+            lastMsg &&
+            lastMsg.role === "assistant" &&
+            lastMsg.action?.type === "add_target";
+          if (!alreadyAskedRecently && (!lastMsg || lastMsg.role !== "user" || lastMsg.text !== followupQuestion)) {
+            state.chatHistory.push({ role: "user", text: followupQuestion });
+          }
+        }
+        const topHighlight = state.aiHighlightMarkers[0];
+        const topFocus =
+          topHighlight && topHighlight.lat != null && topHighlight.lon != null
+            ? {
+                lat: topHighlight.lat,
+                lon: topHighlight.lon,
+                zoom: Math.max(map.getZoom(), 12),
+                label: topHighlight.props?.title || addedTargetLabel || "Destaque #1",
+              }
+            : null;
+        state.chatHistory.push({
+          role: "assistant",
+          text: res.analysis?.answer || `Classe "${addedTargetLabel}" adicionada ao mapa.`,
+          focus: topFocus,
+          addedClass: addedTargetLabel || null,
+        });
+        renderAnswerCard(res, { preserveInitialAnswer: true });
+        if (addedTargetLabel) {
+          showToast(`Classe "${addedTargetLabel}" incorporada ao mapa e à discussão!`);
+        }
+      } else {
+        state.chatHistory = [];
+        renderAnswerCard(res);
+      }
     } catch (err) {
       showToast(err.message, true);
     } finally {
@@ -1004,13 +1899,18 @@
     }
   }
 
-  function renderAnswerCard(res) {
+  function renderAnswerCard(res, { preserveInitialAnswer = false } = {}) {
     answerQuestion.textContent = state.currentQuestion;
-    answerText.textContent = res.analysis?.answer || "Análise finalizada.";
+    if (!preserveInitialAnswer || !answerText.textContent) {
+      answerText.textContent = res.analysis?.answer || "Análise finalizada.";
+    }
 
     // Metrics badges
     answerMetrics.innerHTML = "";
     const chips = [];
+    if (state.markedTargets.length > 1) {
+      chips.push(`Classes: ${state.markedTargets.map((t) => t.label).join(" · ")}`);
+    }
     if (res.spatial_result) {
       const sr = res.spatial_result;
       if (sr.total_count != null) chips.push(`Total: ${sr.total_count} ${sr.primary_target.toLowerCase()}`);
@@ -1022,8 +1922,10 @@
       if (sr.min_dist_m != null) chips.push(`Mais próximo: ${formatDist(sr.min_dist_m)}`);
       if (sr.threshold_m != null) chips.push(`Limiar destaque: ${formatDist(sr.threshold_m)}`);
       if (sr.median_dist_m != null && sr.total_count == null) chips.push(`Mediana: ${formatDist(sr.median_dist_m)}`);
-    } else if (state.markedTargets[0]) {
-      chips.push(`Alvo: ${state.markedTargets[0].label} (${state.markedTargets[0].perc}%)`);
+    } else if (state.markedTargets.length > 0) {
+      for (const mt of state.markedTargets) {
+        chips.push(`Alvo: ${mt.label} (${mt.perc}%)`);
+      }
     }
 
     if (state.config.debug && state.markedTargets.length) {
@@ -1031,7 +1933,7 @@
         const di = mt.debug_info;
         if (!di) continue;
         const srcTxt = Array.isArray(di.sources)
-          ? di.sources.map((s) => `${s.key.toUpperCase()} ${s.weight_pct}%`).join(" · ")
+          ? di.sources.map((s) => `${s.label || s.key.toUpperCase()} ${s.weight_pct}%`).join(" · ")
           : "";
         chips.push(
           `DEBUG ${mt.label}: esc=${di.scale_m}m · pk≤${di.threshold_pk} · p50=${di.median_p50}${srcTxt ? ` · ${srcTxt}` : ""}`
@@ -1081,6 +1983,12 @@
     if (state.lastPrintPreview) btnShowPrint.classList.remove("hidden");
     else btnShowPrint.classList.add("hidden");
 
+    if (state.plan && state.markedTargets.length > 0) btnRefineTargets.classList.remove("hidden");
+    else btnRefineTargets.classList.add("hidden");
+
+    if (state.lastAnalysisResponse) btnAddClass.classList.remove("hidden");
+    else btnAddClass.classList.add("hidden");
+
     // Show "Nesta tela" only when the question isn't anchored to a specific named place (e.g. Paraty/São Luís)
     const isAnchoredToPlace = Boolean(
       (state.analysisScope && state.analysisScope.mode !== "viewport") ||
@@ -1126,7 +2034,17 @@
     for (const msg of state.chatHistory) {
       const bubble = document.createElement("div");
       bubble.className = `chat-bubble ${msg.role === "user" ? "user" : "assistant"}`;
-      bubble.textContent = msg.text || "";
+
+      if (msg.addedClass) {
+        const badge = document.createElement("div");
+        badge.className = "chat-class-badge";
+        badge.textContent = `+ Classe adicionada: ${msg.addedClass}`;
+        bubble.appendChild(badge);
+      }
+
+      const bodySpan = document.createElement("div");
+      bodySpan.textContent = msg.text || "";
+      bubble.appendChild(bodySpan);
 
       if (msg.role === "assistant" && msg.focus && msg.focus.lat != null && msg.focus.lon != null) {
         const focusBtn = document.createElement("button");
@@ -1136,8 +2054,41 @@
         focusBtn.addEventListener("click", () => {
           map.flyTo([msg.focus.lat, msg.focus.lon], msg.focus.zoom || 13, { duration: 0.75 });
         });
-        bubble.appendChild(document.createElement("br"));
         bubble.appendChild(focusBtn);
+      }
+
+      if (
+        msg.role === "assistant" &&
+        msg.action &&
+        msg.action.type === "add_target" &&
+        msg.action.new_target &&
+        msg.action.new_target.label
+      ) {
+        const nt = msg.action.new_target;
+        const alreadyAdded =
+          Boolean(msg.action._completed) ||
+          state.markedTargets.some((m) => m.target_id === nt.id);
+        const actionBtn = document.createElement("button");
+        actionBtn.type = "button";
+        actionBtn.className = `chat-action-btn${alreadyAdded ? " completed" : ""}`;
+        if (alreadyAdded) {
+          actionBtn.disabled = true;
+          actionBtn.textContent = `✓ "${nt.label}" adicionada ao mapa`;
+        } else {
+          const opDesc = msg.action.spatial_operation?.description;
+          actionBtn.textContent = opDesc
+            ? `+ Mapear "${nt.label}" (${opDesc})`
+            : `+ Mapear "${nt.label}" no mapa`;
+          actionBtn.addEventListener("click", () => {
+            startAddClassWorkflow({
+              target: nt,
+              spatialOperation: msg.action.spatial_operation || null,
+              followupQuestion: msg.action.followup_question || "",
+              sourceAction: msg.action,
+            });
+          });
+        }
+        bubble.appendChild(actionBtn);
       }
 
       discussionMessages.appendChild(bubble);
@@ -1195,6 +2146,7 @@
         role: "assistant",
         text: res.reply,
         focus: res.focus || null,
+        action: res.action || null,
       });
       renderDiscussionThread(false);
 
@@ -1270,6 +2222,10 @@
           `Recalculando alvo ${i + 1}/${savedTargets.length} ("${t.label}")…`,
           { stage: "Earth Engine" }
         );
+        const samplesToSend =
+          Array.isArray(t.samples) && t.samples.length
+            ? t.samples
+            : [{ lon: t.lon, lat: t.lat, lado: t.lado || 3, kind: "positive" }];
         const res = await apiPostStream(
           "/api/target/compute",
           {
@@ -1279,6 +2235,7 @@
             color: t.color,
             lon: t.lon,
             lat: t.lat,
+            samples: samplesToSend,
             bounds: state.questionBounds,
             zoom: state.questionZoom ?? map.getZoom(),
             analysis_scope: state.analysisScope,
@@ -1286,9 +2243,9 @@
               ano: state.config.ano,
               lado: t.lado,
               perc: t.perc,
-              peso_fm: state.config.peso_fm,
-              peso_mos: state.config.peso_mos,
-              peso_harm: state.config.peso_harm,
+              peso_fm: t.weights?.peso_fm ?? state.config.peso_fm,
+              peso_mos: t.weights?.peso_mos ?? state.config.peso_mos,
+              peso_harm: t.weights?.peso_harm ?? state.config.peso_harm,
               metrica: state.config.metrica,
               normalizacao: state.config.normalizacao,
               regra: state.config.regra,
@@ -1299,10 +2256,19 @@
           (msg, stage) => setBusy(true, msg, { stage: stage || "Earth Engine" })
         );
         const r = res.result;
+        if (Array.isArray(res.session_target_ids)) {
+          state.sessionTargetIds = new Set(res.session_target_ids);
+        } else {
+          state.sessionTargetIds.add(r.target_id);
+        }
         registerTargetLayers(r);
 
         updated.push({
           ...t,
+          samples: r.samples || samplesToSend,
+          n_positive: r.n_positive ?? samplesToSend.filter((s) => s.kind !== "negative").length,
+          n_negative: r.n_negative ?? samplesToSend.filter((s) => s.kind === "negative").length,
+          perc: r.perc,
           clusters: r.clusters,
           summary: r.summary,
           debug_info: r.debug_info || null,
@@ -1622,6 +2588,8 @@
       state.questionBounds = rec.effective_bounds || rec.viewport?.bounds || null;
       state.questionZoom = rec.viewport?.zoom ?? null;
       state.markedTargets = rec.marked_targets || [];
+      state.sessionTargetIds.clear();
+      state.addingClassContext = null;
       state.lastPrintPreview = rec.print_url || null;
       state.chatHistory = Array.isArray(rec.chat_history) ? rec.chat_history : [];
       state.currentSavedId = rec.id;
@@ -1667,16 +2635,30 @@
         drawReferencePoint(refPt);
       }
       for (const t of state.markedTargets) {
-        if (t.lat == null || t.lon == null) continue;
-        const pinIcon = L.divIcon({
-          className: "",
-          html: `<div class="target-pin" style="background:${t.color || "#00e5a0"}"></div>`,
-          iconSize: [18, 18],
-          iconAnchor: [9, 9],
+        const samples =
+          Array.isArray(t.samples) && t.samples.length
+            ? t.samples
+            : t.lat != null && t.lon != null
+              ? [{ lon: t.lon, lat: t.lat, lado: t.lado || 3, kind: "positive" }]
+              : [];
+        if (!samples.length) continue;
+        const grp = L.layerGroup().addTo(targetMarkersGroup);
+        targetMarkerGroups.set(t.target_id, grp);
+        samples.forEach((s, idx) => {
+          const isNeg = s.kind === "negative";
+          const pinIcon = L.divIcon({
+            className: "",
+            html: `<div class="target-pin ${isNeg ? "neg" : "pos"}" style="background:${isNeg ? "#ef4444" : t.color || "#00e5a0"}">${isNeg ? "&minus;" : "+"}</div>`,
+            iconSize: [20, 20],
+            iconAnchor: [10, 10],
+          });
+          L.marker([s.lat, s.lon], { icon: pinIcon })
+            .bindPopup(
+              `<strong>${isNeg ? "Não-classe (−)" : "Alvo (+)"}: ${escapeHtml(t.label)}</strong>` +
+                `<br>Amostra #${idx + 1}<br>${escapeHtml(t.summary || "")}`
+            )
+            .addTo(grp);
         });
-        L.marker([t.lat, t.lon], { icon: pinIcon })
-          .bindPopup(`<strong>Alvo: ${escapeHtml(t.label)}</strong><br>${escapeHtml(t.summary || "")}`)
-          .addTo(targetMarkersGroup);
       }
 
       // 4. Restore interactive vector layers (counted points + AI highlights GeoJSON)
@@ -1723,7 +2705,12 @@
     $("lbl-target2-hex").textContent = state.config.target2_color;
     $("cfg-debug").checked = Boolean(state.config.debug);
     syncSwatchHighlight(hl);
+    syncUserAuthUI();
+    renderUserProjectsPicker();
     settingsModal.classList.remove("hidden");
+    if (isUserTokenValid() && !state.userProjectsLoaded) {
+      fetchUserGeeProjects();
+    }
   }
 
   function syncSwatchHighlight(hex) {
@@ -1801,8 +2788,238 @@
   });
 
   $("btn-cancel-flow").addEventListener("click", () => {
+    const addCtx = state.addingClassContext;
+    if (addCtx) {
+      state.addingClassContext = null;
+      state.draftTarget = null;
+      state.plan = addCtx.previousPlan || state.plan;
+      state.markedTargets = state.markedTargets.filter((m) => m.target_id !== addCtx.newTargetId);
+      state.sessionTargetIds.delete(addCtx.newTargetId);
+      clearTargetLayers(addCtx.newTargetId);
+      exitMarkingMode();
+      apiPost("/api/session/target/remove", {
+        session_id: SESSION_ID,
+        target_id: addCtx.newTargetId,
+      }).catch(() => {});
+      if (state.lastAnalysisResponse) {
+        answerCard.classList.remove("hidden");
+      }
+      showToast("Adição de nova classe cancelada.");
+      return;
+    }
+
+    const wasRefining = state.refiningAfterAnswer;
+    state.refiningAfterAnswer = false;
+    state.draftTarget = null;
     exitMarkingMode();
-    showToast("Marcação cancelada.");
+    if (wasRefining && state.lastAnalysisResponse) {
+      answerCard.classList.remove("hidden");
+      showToast("Refinamento cancelado.");
+    } else {
+      showToast("Marcação cancelada.");
+    }
+  });
+
+  btnModePos.addEventListener("click", () => {
+    state.sampleMode = "positive";
+    syncMarkingBannerUI();
+  });
+
+  btnModeNeg.addEventListener("click", () => {
+    state.sampleMode = "negative";
+    syncMarkingBannerUI();
+  });
+
+  reviewPerc.addEventListener("input", () => {
+    lblReviewPerc.textContent = `${reviewPerc.value}%`;
+  });
+
+  reviewPerc.addEventListener("change", async () => {
+    if (!state.draftTarget) return;
+    state.draftTarget.perc = Number(reviewPerc.value) || state.config.perc;
+    if (state.draftTarget.samples.length > 0) {
+      await computeAndPreviewDraftTarget(state.draftTarget);
+    }
+  });
+
+  btnUndoSample.addEventListener("click", async () => {
+    const draft = state.draftTarget;
+    if (!draft || !draft.samples.length) return;
+    const prevSamples = draft.samples.map((s) => ({ ...s }));
+    draft.samples.pop();
+
+    const hasPos = draft.samples.some((s) => s.kind !== "negative");
+    if (!draft.samples.length || !hasPos) {
+      draft.samples = [];
+      clearTargetLayers(draft.target_id);
+      state.markedTargets = state.markedTargets.filter((m) => m.target_id !== draft.target_id);
+      state.markingPhase = "pick_initial";
+      state.sampleMode = "positive";
+      syncMarkingBannerUI();
+      showToast("Amostras removidas. Clique em um novo exemplo da classe no mapa.");
+      return;
+    }
+
+    await computeAndPreviewDraftTarget(draft, prevSamples);
+  });
+
+  btnResetSamples.addEventListener("click", async () => {
+    const draft = state.draftTarget;
+    if (!draft) return;
+    if (draft.samples.length > 1) {
+      const prevSamples = draft.samples.map((s) => ({ ...s }));
+      const firstPos = draft.samples.find((s) => s.kind !== "negative") || draft.samples[0];
+      draft.samples = [{ ...firstPos }];
+      state.sampleMode = "positive";
+      await computeAndPreviewDraftTarget(draft, prevSamples);
+    } else {
+      draft.samples = [];
+      clearTargetLayers(draft.target_id);
+      state.markedTargets = state.markedTargets.filter((m) => m.target_id !== draft.target_id);
+      state.markingPhase = "pick_initial";
+      state.sampleMode = "positive";
+      syncMarkingBannerUI();
+      showToast("Clique no mapa para escolher um novo ponto inicial.");
+    }
+  });
+
+  btnConfirmTarget.addEventListener("click", async () => {
+    if (state.addingClassContext) {
+      const ctx = state.addingClassContext;
+      state.addingClassContext = null;
+      state.draftTarget = null;
+      exitMarkingMode();
+      await runFinalAnalysis({
+        preserveDiscussion: true,
+        followupQuestion: ctx.followupQuestion,
+        addedTargetLabel: ctx.newTargetLabel,
+        sourceAction: ctx.sourceAction,
+      });
+      return;
+    }
+
+    const targets = state.plan?.targets || [];
+    if (state.refiningAfterAnswer) {
+      state.refiningAfterAnswer = false;
+      state.draftTarget = null;
+      exitMarkingMode();
+      await runFinalAnalysis();
+      return;
+    }
+    const nextIdx = state.targetIndex + 1;
+    if (nextIdx >= targets.length) {
+      state.draftTarget = null;
+      exitMarkingMode();
+      await runFinalAnalysis();
+    } else {
+      enterMarkingStep(nextIdx);
+    }
+  });
+
+  btnAddClass.addEventListener("click", openAddClassModal);
+  closeAddClass.addEventListener("click", () => addClassModal.classList.add("hidden"));
+  btnCancelAddClass.addEventListener("click", () => addClassModal.classList.add("hidden"));
+  addClassModal.addEventListener("click", (e) => {
+    if (e.target === addClassModal) addClassModal.classList.add("hidden");
+  });
+
+  addClassForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const label = addClassLabel.value.trim();
+    if (!label) {
+      showToast("Informe o nome da nova classe.", true);
+      addClassLabel.focus();
+      return;
+    }
+
+    const relVal = addClassRelation.value || "none";
+    const newId = slugifyTargetId(label);
+    let spatialOp = null;
+    let defaultQuestion = "";
+
+    if (relVal === "count") {
+      spatialOp = {
+        type: "count",
+        primary_target_id: newId,
+        reference_target_id: null,
+        reference_point: state.plan?.spatial_operation?.reference_point || null,
+        max_distance_m: null,
+        description: `Contagem de ${label}`,
+      };
+      defaultQuestion = `Quantas ocorrências de ${label} existem nesta área?`;
+    } else if (relVal.includes(":")) {
+      const [mode, refTid] = relVal.split(":");
+      const refTarget = state.markedTargets.find((t) => t.target_id === refTid);
+      const refLabel = refTarget?.label || refTid;
+      if (mode === "new_nearest") {
+        spatialOp = {
+          type: "nearest",
+          primary_target_id: newId,
+          reference_target_id: refTid,
+          reference_point: null,
+          max_distance_m: null,
+          description: `${label} mais próximos de ${refLabel}`,
+        };
+        defaultQuestion = `Quais áreas de ${label} estão mais próximas de ${refLabel}?`;
+      } else if (mode === "existing_nearest") {
+        spatialOp = {
+          type: "nearest",
+          primary_target_id: refTid,
+          reference_target_id: newId,
+          reference_point: null,
+          max_distance_m: null,
+          description: `${refLabel} mais próximos de ${label}`,
+        };
+        defaultQuestion = `Quais áreas de ${refLabel} estão mais próximas de ${label}?`;
+      } else if (mode === "overlap") {
+        spatialOp = {
+          type: "overlap",
+          primary_target_id: newId,
+          reference_target_id: refTid,
+          reference_point: null,
+          max_distance_m: null,
+          description: `Sobreposição: ${label} ∩ ${refLabel}`,
+        };
+        defaultQuestion = `Onde ${label} e ${refLabel} se sobrepõem no mapa?`;
+      } else if (mode === "compare") {
+        spatialOp = {
+          type: "compare",
+          primary_target_id: newId,
+          reference_target_id: refTid,
+          reference_point: null,
+          max_distance_m: null,
+          description: `Comparação: ${label} vs ${refLabel}`,
+        };
+        defaultQuestion = `Como ${label} se distribui em relação a ${refLabel}?`;
+      }
+    } else {
+      defaultQuestion = `Incorpore a nova classe "${label}" ao mapa e analise como ela se relaciona com a discussão atual.`;
+    }
+
+    const customQuestion = addClassQuestion.value.trim();
+    addClassModal.classList.add("hidden");
+
+    startAddClassWorkflow({
+      target: {
+        id: newId,
+        label,
+        prompt: `Clique em um exemplo de ${label} no mapa.`,
+        suggested_window: 3,
+        suggested_percentile: state.config.perc,
+      },
+      spatialOperation: spatialOp,
+      followupQuestion: customQuestion || defaultQuestion,
+    });
+  });
+
+  btnRefineTargets.addEventListener("click", () => {
+    if (!state.plan || !state.markedTargets.length) return;
+    state.refiningAfterAnswer = true;
+    answerCard.classList.add("hidden");
+    btnReopenAnswer.classList.add("hidden");
+    clearAnalysisOverlayLayers();
+    enterMarkingStep(0, { forceReview: true });
+    showToast("Adicione amostras + ou − e clique em 'Reanalisar com IA' quando estiver satisfeito.");
   });
 
   markingColor.addEventListener("input", () => {
@@ -1812,6 +3029,38 @@
     markingStep.style.color = c;
     const curTarget = state.plan?.targets?.[state.targetIndex];
     if (curTarget) curTarget.color = c;
+    if (state.draftTarget) state.draftTarget.color = c;
+  });
+
+  markingColor.addEventListener("change", async () => {
+    if (state.markingPhase === "review" && state.draftTarget && state.draftTarget.samples.length > 0) {
+      await computeAndPreviewDraftTarget(state.draftTarget);
+    }
+  });
+
+  [
+    [roundPesoMos, "peso_mos"],
+    [roundPesoFm, "peso_fm"],
+    [roundPesoHarm, "peso_harm"],
+  ].forEach(([el, key]) => {
+    el.addEventListener("input", () => {
+      if (!state.draftTarget) return;
+      if (!state.draftTarget.weights) state.draftTarget.weights = getDefaultRoundWeights();
+      state.draftTarget.weights[key] = Number(el.value);
+      syncRoundWeightsUI(state.draftTarget.weights);
+    });
+    el.addEventListener("change", async () => {
+      if (!state.draftTarget) return;
+      const w = state.draftTarget.weights || getDefaultRoundWeights();
+      const total = Number(w.peso_mos ?? 0) + Number(w.peso_fm ?? 0) + Number(w.peso_harm ?? 0);
+      if (total <= 0) {
+        showToast("Mantenha ao menos um peso maior que zero (Espectro, Contexto Espacial ou Contexto Temporal).", true);
+        return;
+      }
+      if (state.markingPhase === "review" && state.draftTarget.samples.length > 0) {
+        await computeAndPreviewDraftTarget(state.draftTarget);
+      }
+    });
   });
 
   markingScope.addEventListener("change", () => {
@@ -1867,13 +3116,36 @@
 
   $("btn-settings").addEventListener("click", openSettings);
   $("btn-gee-status").addEventListener("click", openSettings);
+  btnGoogleAuth.addEventListener("click", () => {
+    if (isUserTokenValid()) openSettings();
+    else signInWithGoogle();
+  });
+  btnSettingsGoogleLogin.addEventListener("click", signInWithGoogle);
+  btnSettingsGoogleLogout.addEventListener("click", signOutGoogle);
   btnDebugBadge.addEventListener("click", openSettings);
   $("close-settings").addEventListener("click", () => settingsModal.classList.add("hidden"));
   $("btn-save-settings").addEventListener("click", saveSettings);
   $("btn-reconnect-gee").addEventListener("click", () => {
-    state.config.geeProject = $("cfg-gee-project").value.trim();
+    const proj = $("cfg-gee-project").value.trim();
+    if (state.serverAuth.requireUserGeeAuth && !proj) {
+      showToast("Informe seu GEE Cloud Project ID antes de conectar.", true);
+      $("cfg-gee-project")?.focus();
+      return;
+    }
+    state.config.geeProject = proj;
     localStorage.setItem("atma_gee_project", state.config.geeProject);
+    settingsModal.classList.add("hidden");
     initGEE();
+  });
+
+  cfgGeeProjectSelect.addEventListener("change", () => {
+    if (cfgGeeProjectSelect.value) {
+      $("cfg-gee-project").value = cfgGeeProjectSelect.value;
+    }
+  });
+
+  btnRefreshProjects.addEventListener("click", () => {
+    fetchUserGeeProjects({ force: true });
   });
 
   $("close-answer").addEventListener("click", collapseAnswerCard);
@@ -1897,7 +3169,13 @@
     state.analysisScope = null;
     state.questionBounds = null;
     state.questionZoom = null;
+    state.markingPhase = null;
+    state.sampleMode = "positive";
+    state.refiningAfterAnswer = false;
+    state.draftTarget = null;
     state.markedTargets = [];
+    state.sessionTargetIds.clear();
+    state.addingClassContext = null;
     state.lastAnalysisResponse = null;
     state.chatHistory = [];
     state.currentSavedId = null;
@@ -1944,17 +3222,39 @@
 
   // Boot
   (async function boot() {
+    let health = null;
     try {
       const resp = await fetch("/api/health");
-      const h = await resp.json();
-      if (h.gee_project && !state.config.geeProject) {
-        state.config.geeProject = h.gee_project;
+      health = await resp.json();
+      state.serverAuth.oauthClientId = health.oauth_client_id || "";
+      state.serverAuth.requireUserGeeAuth = Boolean(health.require_user_gee_auth);
+      state.serverAuth.serverHasGeminiKey = Boolean(health.gemini_configured);
+      if (!state.serverAuth.requireUserGeeAuth && health.gee_project && !state.config.geeProject) {
+        state.config.geeProject = health.gee_project;
       }
-      if (localStorage.getItem("atma_debug_mode") === null && typeof h.debug_mode === "boolean") {
-        state.config.debug = h.debug_mode;
+      if (localStorage.getItem("atma_debug_mode") === null && typeof health.debug_mode === "boolean") {
+        state.config.debug = health.debug_mode;
       }
     } catch (_) {}
+
     applyDebugMode(state.config.debug);
+    syncUserAuthUI();
+
+    if (state.serverAuth.requireUserGeeAuth && (!isUserTokenValid() || !state.config.geeProject)) {
+      state.geeReady = false;
+      geeDot.className = "status-dot error";
+      geeStatusText.textContent = isUserTokenValid() ? "Configurar Projeto GEE" : "Entrar no GEE";
+      await refreshSavedList();
+      if (isUserTokenValid()) {
+        openSettings();
+        await fetchUserGeeProjects({ force: true });
+        showToast("Escolha ou digite seu GEE Cloud Project ID e clique em Conectar.");
+      } else {
+        showToast("Clique em 'Entrar com Google' no canto superior direito para conectar sua conta GEE.");
+      }
+      return;
+    }
+
     await Promise.all([initGEE(), refreshSavedList()]);
   })();
 })();

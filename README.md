@@ -35,5 +35,26 @@ Aplicação geoespacial minimalista (**mapa fullscreen + campo de pergunta**) co
 
 4. Abra no navegador: `http://localhost:5050` (e visite `http://localhost:5050/agradecimentos` para a página de agradecimentos ao time).
 
+## Deploy no Cloud Run (cada usuário paga o próprio uso)
+
+Para publicar no Cloud Run fazendo com que **cada usuário use a própria conta e cota do Google Earth Engine** (e a própria chave Gemini, se desejar):
+
+1. **Crie um OAuth 2.0 Client ID (Aplicativo da Web)** em *Google Cloud Console → APIs & Services → Credentials*:
+   - Em **Authorized JavaScript origins**, adicione a URL do seu Cloud Run (ex.: `https://symbolic-map-xxxx.run.app`) e, se quiser testar localmente, `http://localhost:5050`.
+   - Na **OAuth consent screen**, adicione os escopos `https://www.googleapis.com/auth/earthengine` e `https://www.googleapis.com/auth/devstorage.read_only` (uso **Interno** no Workspace ou **Externo em modo Teste** para até 100 testadores; acesso público irrestrito exige verificação OAuth do Google).
+2. **Faça o deploy no Cloud Run** (omita `GEMINI_API_KEY` do servidor se cada usuário for informar a própria chave nas Configurações ⚙️):
+   ```bash
+   gcloud run deploy symbolic-map \
+     --source . \
+     --region us-central1 \
+     --allow-unauthenticated \
+     --session-affinity \
+     --max-instances=1 \
+     --set-env-vars="GOOGLE_OAUTH_CLIENT_ID=SEU_CLIENT_ID.apps.googleusercontent.com,REQUIRE_USER_GEE_AUTH=true"
+   ```
+   - `--session-affinity` (e `--max-instances=1` para turmas/grupos pequenos) garante que o estado de alvos em memória permaneça na mesma instância durante a sessão.
+   - Com `REQUIRE_USER_GEE_AUTH=true`, o backend **nunca** usa a Service Account do Cloud Run: todo usuário entra pelo botão **"Entrar com Google"** no topo direito e informa o próprio **GEE Cloud Project ID** nas Configurações ⚙️.
+3. **Permissão nos assets**: cada usuário final precisa ter acesso de leitura aos assets configurados em `backend/gee_engine.py` (mosaico, Feature Map COG e harmônicos) ou eles precisam estar compartilhados publicamente / com o grupo.
+
 ## Grupo de Feature Maps
 - **Maria Dias** · **Luiz Cortinhas** · **Barbara** · **Maria Luize** · **Clebson** · **Soltan** · **Yasmin**
