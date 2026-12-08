@@ -1,6 +1,6 @@
 var ANO = 2020;
 
-var HARM_COLECAO = 'projects/solvedltda/assets/MB11_FM/harmonicos';
+var HARM_COLECAO = 'projects/mapbiomas-brazil/assets/GT-FEATURE-MAPS/harmonicos/harmonicos';
 var INDICES_DIST = ['NDVI', 'MNDWI'];
 var BANDAS_MOSAICO = null;
 

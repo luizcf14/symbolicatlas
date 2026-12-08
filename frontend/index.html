@@ -37,6 +37,10 @@
 
   <!-- Top-Right Minimal Controls (Status + Saved + Layers + Credits + Settings) -->
   <div class="top-right-bar">
+    <button id="btn-debug-badge" class="pill-btn debug-pill hidden" title="Modo DEBUG ativo — todas as camadas de seleção do alvo estão ativadas (clique para configurar)">
+      <span class="debug-dot"></span>
+      <span>DEBUG</span>
+    </button>
     <button id="btn-gee-status" class="pill-btn status-pill" title="Status do Google Earth Engine">
       <span class="status-dot connecting" id="gee-dot"></span>
       <span id="gee-status-text">Conectando GEE…</span>
@@ -129,9 +133,13 @@
   </div>
 
   <!-- Floating Loading Pill (Top-Center) -->
-  <div id="busy-pill" class="glass-panel busy-pill hidden">
+  <div id="busy-pill" class="glass-panel busy-pill hidden" role="status" aria-live="polite">
     <div class="spinner"></div>
-    <span id="busy-text">Processando…</span>
+    <div class="busy-copy">
+      <span id="busy-stage" class="busy-stage hidden"></span>
+      <span id="busy-text">Processando…</span>
+    </div>
+    <span id="busy-timer" class="busy-timer">0s</span>
   </div>
 
   <!-- Floating Answer Card (Top-Left, appears after analysis) -->
@@ -334,6 +342,19 @@
             </div>
             <span id="lbl-highlight-hex" class="hex-label">#a855f7</span>
           </div>
+        </div>
+
+        <hr class="divider" />
+        <div class="section-label">Diagnóstico e Depuração</div>
+
+        <div class="form-group debug-setting-box">
+          <label class="debug-toggle-label">
+            <input id="cfg-debug" type="checkbox" />
+            <span><strong>Modo DEBUG</strong> — ativar todas as camadas usadas na seleção do alvo</span>
+          </label>
+          <small class="debug-hint">
+            Mantém visíveis no mapa o Feature Map, Harmônicos, distâncias e percentis individuais por fonte (FM, Mosaico, Harmônicos), distância contínua combinada e gradiente espacial.
+          </small>
         </div>
       </div>
 

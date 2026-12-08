@@ -14,7 +14,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 from io import BytesIO
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import ee
 import requests
@@ -27,18 +27,19 @@ DEFAULT_HIGHLIGHT_COLOR = "#a855f7"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "ano": 2020,
-    "harm_colecao": "projects/solvedltda/assets/MB11_FM/harmonicos",
+    "harm_colecao": "projects/mapbiomas-brazil/assets/GT-FEATURE-MAPS/harmonicos/harmonicos",
     "indices_dist": ["NDVI", "MNDWI"],
     "bandas_mosaico": None,
     "peso_fm": 1.0,
     "peso_mos": 0.5,
     "peso_harm": 1.0,
-    "metrica": "euclidiana",       # 'euclidiana' | 'cosseno'
+    "metrica": "cosseno",       # 'euclidiana' | 'cosseno'
     "perc": 5,                     # 1..25 (% mais parecidos)
     "normalizacao": "posto",       # 'posto' | 'mediana'
     "regra": "media",              # 'media' | 'todas'
     "lado": 1,                     # 1, 3, 5, 7, 11
     "suavizar": False,
+    "debug": False,
 }
 
 
@@ -211,12 +212,20 @@ class GEEEngine:
         if not self._initialized or (project and project != self._project):
             self.initialize(project=project)
 
-    def get_year_bundle(self, ano: int = 2020, project: Optional[str] = None) -> Dict[str, Any]:
+    def get_year_bundle(
+        self,
+        ano: int = 2020,
+        project: Optional[str] = None,
+        on_progress: Optional[Callable[[str, str], None]] = None,
+    ) -> Dict[str, Any]:
         """Load and cache mosaic, featureMap, harmonics, and base tile layers for a year."""
         self._ensure_init(project=project)
         with self._lock:
             if ano in self._year_cache:
                 return self._year_cache[ano]
+
+        if on_progress:
+            on_progress("Lendo metadados do Mosaico, Feature Map e Harmônicos…", "Earth Engine")
 
         proj = ee.Projection("EPSG:4326").atScale(30)
 
@@ -334,6 +343,9 @@ class GEEEngine:
             initial_center = [-1.2, -46.5]
 
         # Build base mosaic tile URL (swir1, nir, red) with p2-p98 stretch
+        if on_progress:
+            on_progress("Gerando camadas base do mapa…", "Earth Engine")
+
         cor_mos = [b for b in ["swir1", "nir", "red"] if b in mos_bandas]
         mosaic_vis: Dict[str, Any] = {"min": [0, 0, 0], "max": [3000, 3000, 3000]}
         mosaic_tile_url = None
@@ -365,6 +377,48 @@ class GEEEngine:
             else None
         )
 
+        harm_tile_url = None
+        harm_vis_bands: List[str] = []
+        if harm_decoded is not None and nomes_h:
+            try:
+                if len(nomes_h) >= 3:
+                    harm_vis_bands = nomes_h[:3]
+                    harm_vis: Dict[str, Any] = {"min": [0, -0.3, -0.3], "max": [0.8, 0.3, 0.3]}
+                    try:
+                        h_stats = (
+                            harm_decoded.select(harm_vis_bands)
+                            .reduceRegion(
+                                reducer=ee.Reducer.percentile([2, 98]),
+                                geometry=regiao_inicial,
+                                scale=300,
+                                bestEffort=True,
+                                maxPixels=int(1e6),
+                            )
+                            .getInfo()
+                        )
+                        if h_stats and all(
+                            h_stats.get(f"{b}_p2") is not None and h_stats.get(f"{b}_p98") is not None
+                            for b in harm_vis_bands
+                        ):
+                            harm_vis = {
+                                "min": [h_stats[f"{b}_p2"] for b in harm_vis_bands],
+                                "max": [
+                                    max(h_stats[f"{b}_p98"], h_stats[f"{b}_p2"] + 1e-4)
+                                    for b in harm_vis_bands
+                                ],
+                            }
+                    except Exception:
+                        pass
+                    harm_tile_url = harm_decoded.select(harm_vis_bands).getMapId(harm_vis)["tile_fetcher"].url_format
+                else:
+                    harm_vis_bands = [nomes_h[0]]
+                    harm_tile_url = harm_decoded.select(harm_vis_bands).getMapId(
+                        {"min": -0.5, "max": 0.8, "palette": PALETA_DIST}
+                    )["tile_fetcher"].url_format
+            except Exception:
+                harm_tile_url = None
+                harm_vis_bands = []
+
         bundle = {
             "ano": ano,
             "fm": fm if fm_n is not None else None,
@@ -384,6 +438,8 @@ class GEEEngine:
             "mosaic_vis": mosaic_vis,
             "mosaic_tile_url": mosaic_tile_url,
             "fm_tile_url": fm_tile_url,
+            "harm_tile_url": harm_tile_url,
+            "harm_vis_bands": harm_vis_bands,
             "initial_bounds": initial_bounds,
             "initial_center": initial_center,
         }
@@ -452,6 +508,7 @@ class GEEEngine:
         params: Optional[Dict[str, Any]] = None,
         analysis_scope: Optional[Dict[str, Any]] = None,
         project: Optional[str] = None,
+        on_progress: Optional[Callable[[str, str], None]] = None,
     ) -> Dict[str, Any]:
         """
         Port of `leAlvo` + `desenha` from minimalDistance.js.
@@ -463,12 +520,13 @@ class GEEEngine:
         ano = int(cfg["ano"])
         lado = int(cfg["lado"])
         suavizar = bool(cfg["suavizar"])
+        debug = bool(cfg.get("debug", False))
         metrica = str(cfg["metrica"])
         normalizacao = str(cfg["normalizacao"])
         regra = str(cfg["regra"])
         perc = max(1, min(50, int(cfg["perc"])))
 
-        bundle = self.get_year_bundle(ano=ano, project=project)
+        bundle = self.get_year_bundle(ano=ano, project=project, on_progress=on_progress)
         fm_n = bundle["fm_n"]
         mos = bundle["mos"]
         harm = bundle["harm"]
@@ -481,6 +539,8 @@ class GEEEngine:
         area = self.janela(lon, lat, lado)
 
         # 1. Read target signatures in a single getInfo() call
+        if on_progress:
+            on_progress(f'Lendo assinatura de "{label}" no Earth Engine…', "Earth Engine")
         req_dict: Dict[str, Any] = {
             "mos": self._media(mos, area),
         }
@@ -579,6 +639,8 @@ class GEEEngine:
         if fm_vec and dv["fm"] > 0:
             fontes.append(
                 {
+                    "key": "fm",
+                    "short": "Feature Map",
                     "nome": f"feature map ({metrica})",
                     "d": distancia_fm(),
                     "w": dv["fm"],
@@ -588,6 +650,8 @@ class GEEEngine:
         if mos_vec and dv["mos"] > 0:
             fontes.append(
                 {
+                    "key": "mos",
+                    "short": "Mosaico",
                     "nome": "mosaico (desvios padrão)",
                     "d": distancia_mosaico(),
                     "w": dv["mos"],
@@ -597,6 +661,8 @@ class GEEEngine:
         if h_dict and dv["harm"] > 0:
             fontes.append(
                 {
+                    "key": "harm",
+                    "short": "Harmônicos",
                     "nome": "harmônicos",
                     "d": distancia_harm(),
                     "w": dv["harm"],
@@ -648,6 +714,8 @@ class GEEEngine:
             d_img = d_img.rename("d")
 
         # 6. Compute percentile threshold [perc, 50] over viewport
+        if on_progress:
+            on_progress(f'Calculando similaridade (minimalDistance) para "{label}"…', "Earth Engine")
         stats = (
             d_img.reduceRegion(
                 reducer=ee.Reducer.percentile([perc, 50]),
@@ -667,12 +735,88 @@ class GEEEngine:
         mask_img = d_img.lte(pk).selfMask().rename("mask")
         hex_color = self._hex_clean(color)
 
+        if on_progress:
+            on_progress(
+                f'Gerando camadas do mapa (modo DEBUG) para "{label}"…'
+                if debug
+                else f'Gerando camadas de visualização para "{label}"…',
+                "Earth Engine",
+            )
+
         tile_url_mask = mask_img.getMapId({"palette": [hex_color]})["tile_fetcher"].url_format
         tile_url_distance = d_img.getMapId(
             {"min": 0, "max": max(p50 * 1.2, 1e-4), "palette": PALETA_DIST}
         )["tile_fetcher"].url_format
 
+        debug_layers: List[Dict[str, Any]] = []
+        layer_errors: List[str] = []
+        if debug:
+            norm_label = "Percentil" if normalizacao == "posto" else "Norm. (÷ mediana)"
+            norm_max = 0.5 if normalizacao == "posto" else 1.5
+            for f in fontes:
+                try:
+                    raw_url = f["d"].getMapId(
+                        {"min": 0, "max": f["max"], "palette": PALETA_DIST}
+                    )["tile_fetcher"].url_format
+                    debug_layers.append(
+                        {
+                            "id": f"target_src_dist_{target_id}_{f['key']}",
+                            "name": f"[DEBUG] Distância · {f['nome']} ({label})",
+                            "color": "#7ad151",
+                            "opacity": 0.55,
+                            "kind": "source_distance",
+                            "source": f["key"],
+                            "tile_url": raw_url,
+                        }
+                    )
+                except Exception as exc:
+                    layer_errors.append(f"distância {f['key']}: {exc}")
+
+                try:
+                    norm_url = f["n"].getMapId(
+                        {"min": 0, "max": norm_max, "palette": PALETA_DIST}
+                    )["tile_fetcher"].url_format
+                    debug_layers.append(
+                        {
+                            "id": f"target_src_norm_{target_id}_{f['key']}",
+                            "name": f"[DEBUG] {norm_label} · {f['short']} ({label})",
+                            "color": "#22a884",
+                            "opacity": 0.55,
+                            "kind": "source_normalized",
+                            "source": f["key"],
+                            "tile_url": norm_url,
+                        }
+                    )
+                except Exception as exc:
+                    layer_errors.append(f"normalizada {f['key']}: {exc}")
+
+        debug_info: Dict[str, Any] = {
+            "debug": debug,
+            "metrica": metrica,
+            "normalizacao": normalizacao,
+            "regra": regra,
+            "suavizar": suavizar,
+            "lado": lado,
+            "perc": perc,
+            "scale_m": escala,
+            "threshold_pk": round(float(pk), 4),
+            "median_p50": round(float(p50), 4),
+            "sources": [
+                {
+                    "key": f["key"],
+                    "name": f["nome"],
+                    "weight_pct": round(f["w"] / w_tot * 100),
+                }
+                for f in fontes
+            ],
+            "missing_sources": faltam,
+        }
+        if layer_errors:
+            debug_info["layer_errors"] = layer_errors
+
         # Estimate area (ha) and main clusters inside viewport for grounded AI context
+        if on_progress:
+            on_progress(f'Identificando manchas principais de "{label}"…', "Earth Engine")
         clusters = self._extract_clusters(mask_img, vista, escala, max_clusters=6)
 
         sources_desc = " · ".join(
@@ -731,6 +875,8 @@ class GEEEngine:
             "clusters": clusters,
             "summary": summary,
             "missing_sources": faltam,
+            "debug_layers": debug_layers,
+            "debug_info": debug_info,
         }
 
     @staticmethod
@@ -792,6 +938,7 @@ class GEEEngine:
         ano: int = 2020,
         highlight_color: str = DEFAULT_HIGHLIGHT_COLOR,
         project: Optional[str] = None,
+        debug: bool = False,
     ) -> Dict[str, Any]:
         """
         High-resolution (30 m) topological island detector over a broad scope:
@@ -947,6 +1094,39 @@ class GEEEngine:
         tile_url_result = islands_img.getMapId({"palette": [hl_hex]})["tile_fetcher"].url_format
         result_label = f"{total_count} ilhas detectadas em {scope_label} ({vec_scale} m)"
 
+        debug_layers: List[Dict[str, Any]] = []
+        if debug:
+            try:
+                water_url = sea_water.selfMask().clip(scope_geom).getMapId(
+                    {"palette": ["0284c7"]}
+                )["tile_fetcher"].url_format
+                debug_layers.append(
+                    {
+                        "id": "debug_island_sea_water",
+                        "name": "[DEBUG] Máscara de água (MNDWI/NDWI)",
+                        "color": "#0284c7",
+                        "opacity": 0.5,
+                        "tile_url": water_url,
+                    }
+                )
+            except Exception:
+                pass
+            try:
+                land_url = land_mask.clip(scope_geom).getMapId(
+                    {"palette": ["d97706"]}
+                )["tile_fetcher"].url_format
+                debug_layers.append(
+                    {
+                        "id": "debug_island_land_mask",
+                        "name": "[DEBUG] Máscara de terra (30 m)",
+                        "color": "#d97706",
+                        "opacity": 0.45,
+                        "tile_url": land_url,
+                    }
+                )
+            except Exception:
+                pass
+
         with self._lock:
             self._sessions.setdefault(session_id, {})["__spatial_result__"] = TargetResult(
                 target_id="__spatial_result__",
@@ -994,6 +1174,7 @@ class GEEEngine:
                 {"lat": it["lat"], "lon": it["lon"], "area_ha": it["area_ha"], "min_dist_m": it["min_dist_m"]}
                 for it in all_items
             ],
+            "debug_layers": debug_layers,
         }
 
     def compute_broad_count(
@@ -1189,6 +1370,7 @@ class GEEEngine:
                 {"lat": it["lat"], "lon": it["lon"], "area_ha": it["area_ha"], "min_dist_m": it["min_dist_m"]}
                 for it in all_items
             ],
+            "debug_layers": [],
         }
 
     def compute_spatial_relation(

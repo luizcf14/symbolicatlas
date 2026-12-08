@@ -37,6 +37,7 @@
       highlight_color: localStorage.getItem("atma_highlight_color") || "#a855f7",
       target1_color: localStorage.getItem("atma_target1_color") || "#00e5a0",
       target2_color: localStorage.getItem("atma_target2_color") || "#ff6b35",
+      debug: localStorage.getItem("atma_debug_mode") === "true",
     },
   };
 
@@ -55,7 +56,9 @@
   const markingScope = $("marking-scope");
   const markingWindow = $("marking-window");
   const busyPill = $("busy-pill");
+  const busyStage = $("busy-stage");
   const busyText = $("busy-text");
+  const busyTimer = $("busy-timer");
   const answerCard = $("answer-card");
   const answerQuestion = $("answer-question");
   const answerText = $("answer-text");
@@ -84,6 +87,7 @@
   const printPreviewImg = $("print-preview-img");
   const geeDot = $("gee-dot");
   const geeStatusText = $("gee-status-text");
+  const btnDebugBadge = $("btn-debug-badge");
   const toastEl = $("toast");
 
   // Initialize Leaflet Map (clean fullscreen satellite view)
@@ -146,12 +150,48 @@
     toastTimer = setTimeout(() => toastEl.classList.add("hidden"), 4500);
   }
 
-  function setBusy(active, message = "Processando…") {
+  let isBusy = false;
+  let busyStartedAt = 0;
+  let busyTimerId = null;
+
+  function applyBusyStage(stage = "") {
+    const clean = String(stage || "").trim();
+    busyStage.className = "busy-stage";
+    if (!clean) {
+      busyStage.textContent = "";
+      busyStage.classList.add("hidden");
+      return;
+    }
+    const lower = clean.toLowerCase();
+    if (lower.includes("gemini")) busyStage.classList.add("stage-gemini");
+    else if (lower.includes("earth engine") || lower.includes("gee")) busyStage.classList.add("stage-gee");
+    else if (lower.includes("mapa")) busyStage.classList.add("stage-map");
+    busyStage.textContent = clean;
+  }
+
+  function updateBusyElapsed() {
+    if (!isBusy) return;
+    const secs = Math.max(0, Math.floor((Date.now() - busyStartedAt) / 1000));
+    busyTimer.textContent = `${secs}s`;
+  }
+
+  function setBusy(active, message = "Processando…", { stage = "" } = {}) {
     if (active) {
       busyText.textContent = message;
+      applyBusyStage(stage);
+      if (!isBusy) {
+        isBusy = true;
+        busyStartedAt = Date.now();
+        busyTimer.textContent = "0s";
+        clearInterval(busyTimerId);
+        busyTimerId = setInterval(updateBusyElapsed, 1000);
+      }
       busyPill.classList.remove("hidden");
       askSubmit.disabled = true;
     } else {
+      isBusy = false;
+      clearInterval(busyTimerId);
+      busyTimerId = null;
       busyPill.classList.add("hidden");
       askSubmit.disabled = false;
     }
@@ -177,6 +217,72 @@
     return data;
   }
 
+  async function apiPostStream(url, body = {}, onStatus = null) {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: getHeaders(),
+      body: JSON.stringify({ ...body, stream: true }),
+    });
+
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    if (!ct.includes("application/x-ndjson") || !resp.body) {
+      const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+      if (!resp.ok || data.ok === false) {
+        throw new Error(data.error || `Erro HTTP ${resp.status}`);
+      }
+      return data;
+    }
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      throw new Error(errText || `Erro HTTP ${resp.status}`);
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finalResult = null;
+
+    const handleLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      const evt = JSON.parse(line);
+      if (evt.type === "status") {
+        if (typeof onStatus === "function" && evt.message) {
+          onStatus(evt.message, evt.stage || "");
+        }
+      } else if (evt.type === "error") {
+        throw new Error(evt.error || "Erro durante o processamento.");
+      } else if (evt.type === "result") {
+        finalResult = evt;
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        handleLine(line);
+      }
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      handleLine(buffer);
+    }
+
+    if (!finalResult) {
+      throw new Error("Resposta incompleta do servidor.");
+    }
+    if (finalResult.ok === false) {
+      throw new Error(finalResult.error || "Erro durante o processamento.");
+    }
+    return finalResult;
+  }
+
   function getViewportBounds() {
     const b = map.getBounds();
     return [
@@ -198,7 +304,7 @@
   }
 
   // Layer registry management
-  function registerLayer({ id, name, color, leafletLayer, visible = true, opacity = 0.85, isTile = true, group = null }) {
+  function registerLayer({ id, name, color, leafletLayer, visible = true, opacity = 0.85, isTile = true, group = null, isDebug = false }) {
     // Replace existing layer with same id
     const existingIdx = state.layersRegistry.findIndex((l) => l.id === id);
     if (existingIdx >= 0) {
@@ -216,7 +322,22 @@
       leafletLayer.setOpacity(opacity);
     }
 
-    state.layersRegistry.push({ id, name, color, leafletLayer, visible, opacity, isTile, group });
+    state.layersRegistry.push({ id, name, color, leafletLayer, visible, opacity, isTile, group, isDebug });
+    renderLayersList();
+  }
+
+  function applyDebugMode(enabled) {
+    const active = Boolean(enabled);
+    btnDebugBadge.classList.toggle("hidden", !active);
+
+    for (const item of state.layersRegistry) {
+      if (!item.isDebug) continue;
+      item.visible = active;
+      const targetContainer = item.group || map;
+      const onMap = targetContainer.hasLayer(item.leafletLayer);
+      if (active && !onMap) item.leafletLayer.addTo(targetContainer);
+      else if (!active && onMap) targetContainer.removeLayer(item.leafletLayer);
+    }
     renderLayersList();
   }
 
@@ -281,7 +402,7 @@
     const ordered = [...state.layersRegistry].reverse();
     for (const item of ordered) {
       const row = document.createElement("div");
-      row.className = "layer-item";
+      row.className = item.isDebug ? "layer-item is-debug" : "layer-item";
 
       const top = document.createElement("div");
       top.className = "layer-item-top";
@@ -308,6 +429,12 @@
       text.title = item.name;
 
       labelWrap.append(cb, swatch, text);
+      if (item.isDebug && !String(item.name || "").startsWith("[DEBUG]")) {
+        const tag = document.createElement("span");
+        tag.className = "layer-debug-tag";
+        tag.textContent = "DEBUG";
+        labelWrap.appendChild(tag);
+      }
       top.appendChild(labelWrap);
       row.appendChild(top);
 
@@ -354,9 +481,14 @@
   async function initGEE() {
     geeDot.className = "status-dot connecting";
     geeStatusText.textContent = "Conectando GEE…";
+    setBusy(true, "Conectando ao Google Earth Engine…", { stage: "Earth Engine" });
 
     try {
-      const res = await apiPost("/api/init", { ano: state.config.ano });
+      const res = await apiPostStream(
+        "/api/init",
+        { ano: state.config.ano },
+        (msg, stage) => setBusy(true, msg, { stage: stage || "Earth Engine" })
+      );
       state.geeReady = true;
       geeDot.className = "status-dot ok";
       geeStatusText.textContent = res.project ? `GEE · ${res.project}` : `GEE ${res.ano} pronto`;
@@ -382,16 +514,39 @@
         const fmLayer = L.tileLayer(res.fm_tile_url, {
           maxZoom: 18,
           crossOrigin: true,
-          opacity: 0.85,
+          opacity: 0.75,
         });
         registerLayer({
           id: "base_fm",
           name: `Feature Map ${res.ano} (3 canais)`,
           color: "#8b5cf6",
           leafletLayer: fmLayer,
-          visible: false,
-          opacity: 0.85,
+          visible: state.config.debug,
+          opacity: 0.75,
           isTile: true,
+          isDebug: true,
+        });
+      }
+
+      if (res.harm_tile_url) {
+        const harmBandsSuffix =
+          Array.isArray(res.harm_vis_bands) && res.harm_vis_bands.length
+            ? ` (${res.harm_vis_bands.join(", ")})`
+            : "";
+        const harmLayer = L.tileLayer(res.harm_tile_url, {
+          maxZoom: 18,
+          crossOrigin: true,
+          opacity: 0.75,
+        });
+        registerLayer({
+          id: "base_harm",
+          name: `Harmônicos ${res.ano}${harmBandsSuffix}`,
+          color: "#06b6d4",
+          leafletLayer: harmLayer,
+          visible: state.config.debug,
+          opacity: 0.75,
+          isTile: true,
+          isDebug: true,
         });
       }
 
@@ -409,6 +564,8 @@
       geeDot.className = "status-dot error";
       geeStatusText.textContent = "Configurar GEE";
       showToast(err.message, true);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -473,7 +630,7 @@
     clearDynamicLayers();
     exitMarkingMode();
 
-    setBusy(true, "Interpretando sua pergunta com Gemini…");
+    setBusy(true, "Gemini está interpretando sua pergunta…", { stage: "Gemini" });
     try {
       const res = await apiPost("/api/ask", {
         question: q,
@@ -504,14 +661,109 @@
         showToast(state.plan.summary);
       }
 
-      enterMarkingStep(0);
+      if ((state.plan.targets || []).length === 0) {
+        exitMarkingMode();
+        await runFinalAnalysis();
+      } else {
+        setBusy(false);
+        enterMarkingStep(0);
+      }
     } catch (err) {
+      setBusy(false);
       showToast(err.message, true);
       if (err.message.toLowerCase().includes("gemini")) {
         openSettings();
       }
-    } finally {
-      setBusy(false);
+    }
+  }
+
+  function registerTargetLayers(r) {
+    // Drop marker + exact sample window rectangle
+    const pinIcon = L.divIcon({
+      className: "",
+      html: `<div class="target-pin" style="background:${r.color}"></div>`,
+      iconSize: [18, 18],
+      iconAnchor: [9, 9],
+    });
+    L.marker([r.lat, r.lon], { icon: pinIcon })
+      .bindPopup(`<strong>Alvo: ${escapeHtml(r.label)}</strong><br>${escapeHtml(r.summary)}`)
+      .addTo(targetMarkersGroup);
+
+    if (r.target_box) {
+      L.rectangle(r.target_box, {
+        color: "#ffffff",
+        weight: 2,
+        fillColor: r.color,
+        fillOpacity: 0.35,
+      }).addTo(targetMarkersGroup);
+    }
+
+    // Per-source debug distance & normalized/percentile layers
+    if (Array.isArray(r.debug_layers)) {
+      for (const dl of r.debug_layers) {
+        if (!dl || !dl.tile_url) continue;
+        const dbgOpacity = dl.opacity ?? 0.55;
+        const dbgLayer = L.tileLayer(dl.tile_url, {
+          maxZoom: 18,
+          crossOrigin: true,
+          opacity: dbgOpacity,
+        });
+        registerLayer({
+          id: dl.id,
+          name: dl.name,
+          color: dl.color || "#fde725",
+          leafletLayer: dbgLayer,
+          visible: state.config.debug,
+          opacity: dbgOpacity,
+          isTile: true,
+          group: queryTileGroup,
+          isDebug: true,
+        });
+      }
+    }
+
+    // Continuous combined distance heatmap (active automatically in DEBUG mode)
+    if (r.tile_url_distance) {
+      const distLayer = L.tileLayer(r.tile_url_distance, {
+        maxZoom: 18,
+        crossOrigin: true,
+        opacity: 0.65,
+      });
+      registerLayer({
+        id: `target_dist_${r.target_id}`,
+        name: `Distância contínua · ${r.label}`,
+        color: "#fde725",
+        leafletLayer: distLayer,
+        visible: state.config.debug,
+        opacity: 0.65,
+        isTile: true,
+        group: queryTileGroup,
+        isDebug: true,
+      });
+    }
+
+    // Final target similarity mask tile layer
+    if (r.tile_url_mask) {
+      const maskLayer = L.tileLayer(r.tile_url_mask, {
+        maxZoom: 18,
+        crossOrigin: true,
+        opacity: 0.78,
+      });
+      registerLayer({
+        id: `target_mask_${r.target_id}`,
+        name: `${r.label} (${r.perc}% mais parecidos)`,
+        color: r.color,
+        leafletLayer: maskLayer,
+        visible: true,
+        opacity: 0.78,
+        isTile: true,
+        group: queryTileGroup,
+        isDebug: false,
+      });
+    }
+
+    if (state.config.debug && r.debug_info) {
+      console.debug(`[SymbolicMap DEBUG] Alvo "${r.label}" (${r.target_id}):`, r.debug_info);
     }
   }
 
@@ -532,7 +784,9 @@
     state.markingActive = false;
     mapEl.classList.remove("marking-mode");
     markingBanner.classList.add("hidden");
-    setBusy(true, `Calculando minimalDistance para "${target.label}" no Earth Engine…`);
+    setBusy(true, `Calculando minimalDistance para "${target.label}" no Earth Engine…`, {
+      stage: "Earth Engine",
+    });
 
     // Lock the question's initial bounds on the first target click (when in viewport mode)
     if (!state.questionBounds) {
@@ -541,85 +795,37 @@
     }
 
     try {
-      const res = await apiPost("/api/target/compute", {
-        session_id: SESSION_ID,
-        target_id: target.id,
-        label: target.label,
-        color: target.color,
-        lon,
-        lat,
-        bounds: state.questionBounds,
-        zoom: state.questionZoom ?? map.getZoom(),
-        analysis_scope: state.analysisScope,
-        params: {
-          ano: state.config.ano,
-          lado,
-          perc,
-          peso_fm: state.config.peso_fm,
-          peso_mos: state.config.peso_mos,
-          peso_harm: state.config.peso_harm,
-          metrica: state.config.metrica,
-          normalizacao: state.config.normalizacao,
-          regra: state.config.regra,
-          suavizar: state.config.suavizar,
+      const res = await apiPostStream(
+        "/api/target/compute",
+        {
+          session_id: SESSION_ID,
+          target_id: target.id,
+          label: target.label,
+          color: target.color,
+          lon,
+          lat,
+          bounds: state.questionBounds,
+          zoom: state.questionZoom ?? map.getZoom(),
+          analysis_scope: state.analysisScope,
+          params: {
+            ano: state.config.ano,
+            lado,
+            perc,
+            peso_fm: state.config.peso_fm,
+            peso_mos: state.config.peso_mos,
+            peso_harm: state.config.peso_harm,
+            metrica: state.config.metrica,
+            normalizacao: state.config.normalizacao,
+            regra: state.config.regra,
+            suavizar: state.config.suavizar,
+            debug: state.config.debug,
+          },
         },
-      });
+        (msg, stage) => setBusy(true, msg, { stage: stage || "Earth Engine" })
+      );
 
       const r = res.result;
-
-      // Drop marker + exact sample window rectangle
-      const pinIcon = L.divIcon({
-        className: "",
-        html: `<div class="target-pin" style="background:${r.color}"></div>`,
-        iconSize: [18, 18],
-        iconAnchor: [9, 9],
-      });
-      L.marker([r.lat, r.lon], { icon: pinIcon })
-        .bindPopup(`<strong>Alvo: ${r.label}</strong><br>${r.summary}`)
-        .addTo(targetMarkersGroup);
-
-      if (r.target_box) {
-        L.rectangle(r.target_box, {
-          color: "#ffffff",
-          weight: 2,
-          fillColor: r.color,
-          fillOpacity: 0.35,
-        }).addTo(targetMarkersGroup);
-      }
-
-      // Add similarity mask tile layer immediately to map!
-      const maskLayer = L.tileLayer(r.tile_url_mask, {
-        maxZoom: 18,
-        crossOrigin: true,
-        opacity: 0.78,
-      });
-      registerLayer({
-        id: `target_mask_${r.target_id}`,
-        name: `${r.label} (${r.perc}% mais parecidos)`,
-        color: r.color,
-        leafletLayer: maskLayer,
-        visible: true,
-        opacity: 0.78,
-        isTile: true,
-        group: queryTileGroup,
-      });
-
-      // Add continuous distance heatmap (off by default to keep map crisp)
-      const distLayer = L.tileLayer(r.tile_url_distance, {
-        maxZoom: 18,
-        crossOrigin: true,
-        opacity: 0.65,
-      });
-      registerLayer({
-        id: `target_dist_${r.target_id}`,
-        name: `Distância contínua · ${r.label}`,
-        color: "#fde725",
-        leafletLayer: distLayer,
-        visible: false,
-        opacity: 0.65,
-        isTile: true,
-        group: queryTileGroup,
-      });
+      registerTargetLayers(r);
 
       // Save target info (replace if recomputing same target)
       const idxExisting = state.markedTargets.findIndex((t) => t.target_id === r.target_id);
@@ -633,6 +839,7 @@
         perc: r.perc,
         clusters: r.clusters,
         summary: r.summary,
+        debug_info: r.debug_info || null,
       };
       if (idxExisting >= 0) state.markedTargets[idxExisting] = targetRecord;
       else state.markedTargets.push(targetRecord);
@@ -640,13 +847,19 @@
       showToast(`${r.label} mapeado! (${r.clusters?.length || 0} manchas principais)`);
 
       // Proceed to next target or final analysis
-      enterMarkingStep(state.targetIndex + 1);
+      const nextIdx = state.targetIndex + 1;
+      if (nextIdx >= (state.plan?.targets || []).length) {
+        exitMarkingMode();
+        await runFinalAnalysis();
+      } else {
+        setBusy(false);
+        enterMarkingStep(nextIdx);
+      }
     } catch (err) {
+      setBusy(false);
       showToast(err.message, true);
       // Let user click again on a valid pixel
       enterMarkingStep(state.targetIndex);
-    } finally {
-      setBusy(false);
     }
   });
 
@@ -658,27 +871,33 @@
     setBusy(
       true,
       isCount
-        ? "Varrendo escopo amplo em alta resolução (30 m) no GEE e analisando print com Gemini…"
+        ? "Varrendo escopo amplo em alta resolução (30 m) no Earth Engine…"
         : isMulti
-          ? "Calculando proximidade no GEE, tirando print e analisando com Gemini Vision…"
-          : "Tirando print das camadas e analisando com Gemini Vision…"
+          ? "Calculando proximidade espacial no Earth Engine…"
+          : "Preparando visualização das camadas no mapa…",
+      { stage: isCount || isMulti ? "Earth Engine" : "Mapa" }
     );
 
     try {
       const activeBounds = state.questionBounds || getViewportBounds();
       const activeZoom = state.questionZoom ?? map.getZoom();
-      const res = await apiPost("/api/analyze", {
-        session_id: SESSION_ID,
-        question: state.currentQuestion,
-        plan: state.plan,
-        targets_info: state.markedTargets,
-        bounds: activeBounds,
-        zoom: activeZoom,
-        ano: state.config.ano,
-        proximity_pct: state.config.proximity_pct,
-        analysis_scope: state.analysisScope,
-        highlight_color: getHighlightColor(),
-      });
+      const res = await apiPostStream(
+        "/api/analyze",
+        {
+          session_id: SESSION_ID,
+          question: state.currentQuestion,
+          plan: state.plan,
+          targets_info: state.markedTargets,
+          bounds: activeBounds,
+          zoom: activeZoom,
+          ano: state.config.ano,
+          proximity_pct: state.config.proximity_pct,
+          analysis_scope: state.analysisScope,
+          highlight_color: getHighlightColor(),
+          debug: state.config.debug,
+        },
+        (msg, stage) => setBusy(true, msg, { stage: stage || "Processando" })
+      );
 
       // Lock effective_bounds returned by backend and always center back on the question's area
       if (res.effective_bounds && res.effective_bounds.length === 4) {
@@ -697,6 +916,29 @@
       // 1. Add GEE spatial result layer (e.g., Mangroves nearest to Cities OR all counted islands)
       if (res.spatial_result) {
         const sr = res.spatial_result;
+        if (Array.isArray(sr.debug_layers)) {
+          for (const dl of sr.debug_layers) {
+            if (!dl || !dl.tile_url) continue;
+            const dbgOpacity = dl.opacity ?? 0.5;
+            const dbgLayer = L.tileLayer(dl.tile_url, {
+              maxZoom: 18,
+              crossOrigin: true,
+              opacity: dbgOpacity,
+            });
+            registerLayer({
+              id: dl.id,
+              name: dl.name,
+              color: dl.color || "#38bdf8",
+              leafletLayer: dbgLayer,
+              visible: state.config.debug,
+              opacity: dbgOpacity,
+              isTile: true,
+              group: queryTileGroup,
+              isDebug: true,
+            });
+          }
+        }
+
         if (sr.tile_url_distance_gradient) {
           const gradLayer = L.tileLayer(sr.tile_url_distance_gradient, {
             maxZoom: 18,
@@ -708,10 +950,11 @@
             name: `Gradiente de distância (${sr.primary_target} → ${sr.reference_target})`,
             color: "#ff9f1c",
             leafletLayer: gradLayer,
-            visible: false,
+            visible: state.config.debug,
             opacity: 0.72,
             isTile: true,
             group: queryTileGroup,
+            isDebug: true,
           });
         }
 
@@ -732,6 +975,14 @@
             group: queryTileGroup,
           });
         }
+      }
+
+      if (state.config.debug) {
+        console.debug("[SymbolicMap DEBUG] Análise final:", {
+          effective_bounds: res.effective_bounds,
+          spatial_result: res.spatial_result,
+          marked_targets: state.markedTargets,
+        });
       }
 
       // 2. Render counted points + Gemini Vision GeoJSON highlights as interactive map layers
@@ -773,6 +1024,22 @@
       if (sr.median_dist_m != null && sr.total_count == null) chips.push(`Mediana: ${formatDist(sr.median_dist_m)}`);
     } else if (state.markedTargets[0]) {
       chips.push(`Alvo: ${state.markedTargets[0].label} (${state.markedTargets[0].perc}%)`);
+    }
+
+    if (state.config.debug && state.markedTargets.length) {
+      for (const mt of state.markedTargets) {
+        const di = mt.debug_info;
+        if (!di) continue;
+        const srcTxt = Array.isArray(di.sources)
+          ? di.sources.map((s) => `${s.key.toUpperCase()} ${s.weight_pct}%`).join(" · ")
+          : "";
+        chips.push(
+          `DEBUG ${mt.label}: esc=${di.scale_m}m · pk≤${di.threshold_pk} · p50=${di.median_p50}${srcTxt ? ` · ${srcTxt}` : ""}`
+        );
+        if (Array.isArray(di.missing_sources) && di.missing_sources.length) {
+          chips.push(`DEBUG sem dados (${mt.label}): ${di.missing_sources.join(", ")}`);
+        }
+      }
     }
 
     if (chips.length) {
@@ -879,7 +1146,7 @@
     if (thinking) {
       const t = document.createElement("div");
       t.className = "chat-bubble assistant thinking";
-      t.textContent = "Analisando o mapa e os dados…";
+      t.textContent = "Gemini está gerando insights…";
       discussionMessages.appendChild(t);
     }
 
@@ -896,6 +1163,7 @@
     discussSubmit.disabled = true;
     discussInput.disabled = true;
     renderDiscussionThread(true);
+    setBusy(true, "Gemini está gerando insights sobre sua pergunta…", { stage: "Gemini" });
 
     try {
       const aiHighlights = state.aiHighlightMarkers.map((h) => ({
@@ -941,6 +1209,7 @@
       renderDiscussionThread(false);
       showToast(err.message, true);
     } finally {
+      setBusy(false);
       discussSubmit.disabled = false;
       discussInput.disabled = false;
       discussInput.focus();
@@ -988,63 +1257,55 @@
       true,
       useCurrentViewport
         ? "Aplicando alvos na tela atual…"
-        : `Recalculando em ${scopeDesc}…`
+        : `Recalculando em ${scopeDesc}…`,
+      { stage: "Earth Engine" }
     );
 
     try {
       const updated = [];
-      for (const t of savedTargets) {
-        const res = await apiPost("/api/target/compute", {
-          session_id: SESSION_ID,
-          target_id: t.target_id,
-          label: t.label,
-          color: t.color,
-          lon: t.lon,
-          lat: t.lat,
-          bounds: state.questionBounds,
-          zoom: state.questionZoom ?? map.getZoom(),
-          analysis_scope: state.analysisScope,
-          params: {
-            ano: state.config.ano,
-            lado: t.lado,
-            perc: t.perc,
-            peso_fm: state.config.peso_fm,
-            peso_mos: state.config.peso_mos,
-            peso_harm: state.config.peso_harm,
-            metrica: state.config.metrica,
-            normalizacao: state.config.normalizacao,
-            regra: state.config.regra,
-            suavizar: state.config.suavizar,
+      for (let i = 0; i < savedTargets.length; i++) {
+        const t = savedTargets[i];
+        setBusy(
+          true,
+          `Recalculando alvo ${i + 1}/${savedTargets.length} ("${t.label}")…`,
+          { stage: "Earth Engine" }
+        );
+        const res = await apiPostStream(
+          "/api/target/compute",
+          {
+            session_id: SESSION_ID,
+            target_id: t.target_id,
+            label: t.label,
+            color: t.color,
+            lon: t.lon,
+            lat: t.lat,
+            bounds: state.questionBounds,
+            zoom: state.questionZoom ?? map.getZoom(),
+            analysis_scope: state.analysisScope,
+            params: {
+              ano: state.config.ano,
+              lado: t.lado,
+              perc: t.perc,
+              peso_fm: state.config.peso_fm,
+              peso_mos: state.config.peso_mos,
+              peso_harm: state.config.peso_harm,
+              metrica: state.config.metrica,
+              normalizacao: state.config.normalizacao,
+              regra: state.config.regra,
+              suavizar: state.config.suavizar,
+              debug: state.config.debug,
+            },
           },
-        });
+          (msg, stage) => setBusy(true, msg, { stage: stage || "Earth Engine" })
+        );
         const r = res.result;
-
-        const pinIcon = L.divIcon({
-          className: "",
-          html: `<div class="target-pin" style="background:${r.color}"></div>`,
-          iconSize: [18, 18],
-          iconAnchor: [9, 9],
-        });
-        L.marker([r.lat, r.lon], { icon: pinIcon })
-          .bindPopup(`<strong>Alvo: ${r.label}</strong><br>${r.summary}`)
-          .addTo(targetMarkersGroup);
-
-        const maskLayer = L.tileLayer(r.tile_url_mask, { maxZoom: 18, crossOrigin: true, opacity: 0.78 });
-        registerLayer({
-          id: `target_mask_${r.target_id}`,
-          name: `${r.label} (${r.perc}% mais parecidos)`,
-          color: r.color,
-          leafletLayer: maskLayer,
-          visible: true,
-          opacity: 0.78,
-          isTile: true,
-          group: queryTileGroup,
-        });
+        registerTargetLayers(r);
 
         updated.push({
           ...t,
           clusters: r.clusters,
           summary: r.summary,
+          debug_info: r.debug_info || null,
         });
       }
       state.markedTargets = updated;
@@ -1168,6 +1429,7 @@
 
     btnSaveAnalysis.disabled = true;
     btnSaveAnalysis.textContent = "Salvando…";
+    setBusy(true, "Salvando análise e imagem do mapa…", { stage: "Salvando" });
     try {
       const payload = {
         question: state.currentQuestion,
@@ -1192,6 +1454,7 @@
           suavizar: state.config.suavizar,
           proximity_pct: state.config.proximity_pct,
           highlight_color: getHighlightColor(),
+          debug: state.config.debug,
         },
       };
 
@@ -1207,6 +1470,7 @@
       return null;
     } finally {
       btnSaveAnalysis.disabled = false;
+      setBusy(false);
     }
   }
 
@@ -1317,6 +1581,7 @@
       btnDel.textContent = "✕";
       btnDel.title = "Excluir análise salva";
       btnDel.addEventListener("click", async () => {
+        setBusy(true, "Excluindo análise salva…", { stage: "Salvos" });
         try {
           await fetch(`/api/saved/${encodeURIComponent(item.id)}`, { method: "DELETE" });
           if (state.currentSavedId === item.id) {
@@ -1327,6 +1592,8 @@
           showToast("Análise removida.");
         } catch (err) {
           showToast("Erro ao excluir análise.", true);
+        } finally {
+          setBusy(false);
         }
       });
 
@@ -1337,7 +1604,7 @@
   }
 
   async function restoreSavedAnalysis(id) {
-    setBusy(true, "Restaurando análise salva…");
+    setBusy(true, "Restaurando análise salva…", { stage: "Carregando" });
     try {
       const resp = await fetch(`/api/saved/${encodeURIComponent(id)}`);
       const data = await resp.json();
@@ -1454,6 +1721,7 @@
     $("lbl-target1-hex").textContent = state.config.target1_color;
     $("cfg-target2-color").value = state.config.target2_color;
     $("lbl-target2-hex").textContent = state.config.target2_color;
+    $("cfg-debug").checked = Boolean(state.config.debug);
     syncSwatchHighlight(hl);
     settingsModal.classList.remove("hidden");
   }
@@ -1467,6 +1735,7 @@
   function saveSettings() {
     const prevAno = state.config.ano;
     const prevProj = state.config.geeProject;
+    const prevDebug = state.config.debug;
 
     state.config.geminiApiKey = $("cfg-gemini-key").value.trim();
     state.config.geeProject = $("cfg-gee-project").value.trim();
@@ -1483,20 +1752,35 @@
     state.config.highlight_color = $("cfg-highlight-color").value || "#a855f7";
     state.config.target1_color = $("cfg-target1-color").value || "#00e5a0";
     state.config.target2_color = $("cfg-target2-color").value || "#ff6b35";
+    state.config.debug = $("cfg-debug").checked;
 
     localStorage.setItem("atma_gemini_key", state.config.geminiApiKey);
     localStorage.setItem("atma_gee_project", state.config.geeProject);
     localStorage.setItem("atma_highlight_color", state.config.highlight_color);
     localStorage.setItem("atma_target1_color", state.config.target1_color);
     localStorage.setItem("atma_target2_color", state.config.target2_color);
+    localStorage.setItem("atma_debug_mode", state.config.debug ? "true" : "false");
     applyHighlightTheme(state.config.highlight_color);
+    applyDebugMode(state.config.debug);
 
     // Update marked targets colors so clicking "Recalcular" immediately uses the new class colors
     if (state.markedTargets[0]) state.markedTargets[0].color = state.config.target1_color;
     if (state.markedTargets[1]) state.markedTargets[1].color = state.config.target2_color;
 
     settingsModal.classList.add("hidden");
-    showToast("Configurações salvas.");
+    if (prevDebug !== state.config.debug) {
+      if (state.config.debug) {
+        showToast(
+          state.markedTargets.length
+            ? "Modo DEBUG ativado! Clique em 'Recalcular' para gerar as camadas por fonte dos alvos atuais."
+            : "Modo DEBUG ativado: todas as camadas de seleção do alvo ficarão ativas."
+        );
+      } else {
+        showToast("Modo DEBUG desativado.");
+      }
+    } else {
+      showToast("Configurações salvas.");
+    }
 
     if (prevAno !== state.config.ano || prevProj !== state.config.geeProject || !state.geeReady) {
       initGEE();
@@ -1583,6 +1867,7 @@
 
   $("btn-settings").addEventListener("click", openSettings);
   $("btn-gee-status").addEventListener("click", openSettings);
+  btnDebugBadge.addEventListener("click", openSettings);
   $("close-settings").addEventListener("click", () => settingsModal.classList.add("hidden"));
   $("btn-save-settings").addEventListener("click", saveSettings);
   $("btn-reconnect-gee").addEventListener("click", () => {
@@ -1665,7 +1950,11 @@
       if (h.gee_project && !state.config.geeProject) {
         state.config.geeProject = h.gee_project;
       }
+      if (localStorage.getItem("atma_debug_mode") === null && typeof h.debug_mode === "boolean") {
+        state.config.debug = h.debug_mode;
+      }
     } catch (_) {}
+    applyDebugMode(state.config.debug);
     await Promise.all([initGEE(), refreshSavedList()]);
   })();
 })();

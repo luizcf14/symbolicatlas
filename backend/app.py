@@ -6,13 +6,16 @@ Serves the minimalist fullscreen Leaflet frontend, dedication page, and GEE + Ge
 from __future__ import annotations
 
 import base64
+import json
 import os
+import queue
+import threading
 import traceback
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, request, send_file, send_from_directory
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory, stream_with_context
 from flask_cors import CORS
 
 from backend.gee_engine import DEFAULT_CONFIG, DEFAULT_HIGHLIGHT_COLOR, GEEEngine
@@ -56,6 +59,42 @@ def _error_response(exc: Exception, status: int = 400):
     return jsonify({"ok": False, "error": str(exc)}), status
 
 
+def _stream_ndjson(worker: Callable[[Callable[[str, str], None]], Dict[str, Any]]) -> Response:
+    """Run `worker(emit)` in a background thread and stream status/result NDJSON lines."""
+    events: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+
+    def emit(message: str, stage: str = "") -> None:
+        events.put({"type": "status", "stage": stage, "message": message})
+
+    def run() -> None:
+        try:
+            payload = worker(emit)
+            events.put({"type": "result", **payload})
+        except Exception as exc:
+            traceback.print_exc()
+            events.put({"type": "error", "ok": False, "error": str(exc)})
+        finally:
+            events.put(None)
+
+    threading.Thread(target=run, daemon=True).start()
+
+    def generate():
+        while True:
+            item = events.get()
+            if item is None:
+                break
+            yield json.dumps(item, ensure_ascii=False) + "\n"
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.route("/")
 def index():
     return send_from_directory(str(FRONTEND_DIR), "index.html")
@@ -76,6 +115,7 @@ def health():
             "gee_project": gee.project or os.environ.get("GEE_PROJECT") or "",
             "gemini_configured": has_env_gemini,
             "gemini_model": os.environ.get("GEMINI_MODEL", DEFAULT_MODEL),
+            "debug_mode": os.environ.get("DEBUG_MODE", "").strip().lower() in ("1", "true", "yes", "on"),
             "defaults": DEFAULT_CONFIG,
         }
     )
@@ -88,12 +128,17 @@ def api_init():
         data: Dict[str, Any] = request.get_json(silent=True) or {}
         ano = int(data.get("ano", DEFAULT_CONFIG["ano"]))
         project = _get_gee_project()
+        stream = bool(data.get("stream", False))
 
-        init_info = gee.initialize(project=project)
-        bundle = gee.get_year_bundle(ano=ano, project=project)
-
-        return jsonify(
-            {
+        def worker(emit: Callable[[str, str], None]) -> Dict[str, Any]:
+            emit("Conectando ao Google Earth Engine…", "Earth Engine")
+            init_info = gee.initialize(project=project)
+            emit(
+                f"Carregando Mosaico MapBiomas {ano}, Feature Map e Harmônicos…",
+                "Earth Engine",
+            )
+            bundle = gee.get_year_bundle(ano=ano, project=project, on_progress=emit)
+            return {
                 "ok": True,
                 "project": init_info.get("project"),
                 "ano": ano,
@@ -103,11 +148,16 @@ def api_init():
                 "n_harm_assets": bundle["n_harm_assets"],
                 "mosaic_tile_url": bundle["mosaic_tile_url"],
                 "fm_tile_url": bundle["fm_tile_url"],
+                "harm_tile_url": bundle.get("harm_tile_url"),
+                "harm_vis_bands": bundle.get("harm_vis_bands") or [],
                 "initial_bounds": bundle["initial_bounds"],
                 "initial_center": bundle["initial_center"],
                 "defaults": DEFAULT_CONFIG,
             }
-        )
+
+        if stream:
+            return _stream_ndjson(worker)
+        return jsonify(worker(lambda *_: None))
     except Exception as exc:
         return _error_response(exc, status=500)
 
@@ -150,21 +200,29 @@ def api_compute_target():
         zoom = int(data["zoom"]) if data.get("zoom") is not None else None
         params = data.get("params") or {}
         analysis_scope = data.get("analysis_scope")
+        project = _get_gee_project()
+        stream = bool(data.get("stream", False))
 
-        result = gee.compute_target_similarity(
-            session_id=session_id,
-            target_id=target_id,
-            label=label,
-            color=color,
-            lon=lon,
-            lat=lat,
-            bounds=bounds,
-            zoom=zoom,
-            params=params,
-            analysis_scope=analysis_scope,
-            project=_get_gee_project(),
-        )
-        return jsonify({"ok": True, "result": result})
+        def worker(emit: Callable[[str, str], None]) -> Dict[str, Any]:
+            result = gee.compute_target_similarity(
+                session_id=session_id,
+                target_id=target_id,
+                label=label,
+                color=color,
+                lon=lon,
+                lat=lat,
+                bounds=bounds,
+                zoom=zoom,
+                params=params,
+                analysis_scope=analysis_scope,
+                project=project,
+                on_progress=emit,
+            )
+            return {"ok": True, "result": result}
+
+        if stream:
+            return _stream_ndjson(worker)
+        return jsonify(worker(lambda *_: None))
     except Exception as exc:
         return _error_response(exc, status=400)
 
@@ -189,124 +247,138 @@ def api_analyze():
         proximity_pct = int(data.get("proximity_pct", 20))
         analysis_scope = data.get("analysis_scope") or plan.get("analysis_scope")
         highlight_color = str(data.get("highlight_color") or DEFAULT_HIGHLIGHT_COLOR)
+        debug = bool(data.get("debug", False))
         project = _get_gee_project()
-
-        # 1. Exact GEE spatial relation or broad-scope high-res counting
-        spatial_result = None
-        spatial_op = plan.get("spatial_operation")
-        op_type = str(spatial_op.get("type", "")).lower() if isinstance(spatial_op, dict) else ""
-        ref_point = spatial_op.get("reference_point") if isinstance(spatial_op, dict) else None
-
-        if op_type == "count_islands":
-            spatial_result = gee.compute_island_count(
-                session_id=session_id,
-                bounds=bounds,
-                analysis_scope=analysis_scope,
-                reference_point=ref_point,
-                ano=ano,
-                highlight_color=highlight_color,
-                project=project,
-            )
-        elif op_type == "count" and spatial_op.get("primary_target_id"):
-            spatial_result = gee.compute_broad_count(
-                session_id=session_id,
-                primary_target_id=spatial_op["primary_target_id"],
-                bounds=bounds,
-                analysis_scope=analysis_scope,
-                reference_point=ref_point,
-                highlight_color=highlight_color,
-                project=project,
-            )
-        elif (
-            isinstance(spatial_op, dict)
-            and spatial_op.get("primary_target_id")
-            and (spatial_op.get("reference_target_id") or ref_point)
-        ):
-            spatial_result = gee.compute_spatial_relation(
-                session_id=session_id,
-                relation_type=op_type or "nearest",
-                primary_target_id=spatial_op["primary_target_id"],
-                reference_target_id=spatial_op.get("reference_target_id"),
-                bounds=bounds,
-                zoom=zoom,
-                max_distance_m=spatial_op.get("max_distance_m"),
-                proximity_pct=proximity_pct,
-                reference_point=ref_point,
-                analysis_scope=analysis_scope,
-                highlight_color=highlight_color,
-                project=project,
-            )
-
-        # Effective bounds cover the entire broad analysis scope (even if user zoomed in to click!)
-        resolved_bounds, _, _ = gee.resolve_analysis_scope(analysis_scope, bounds)
-        effective_bounds = (
-            spatial_result.get("scope_bounds")
-            if spatial_result and spatial_result.get("scope_bounds")
-            else resolved_bounds
-        )
-
-        # Gather target info (including clusters passed from frontend if available)
-        targets_info = data.get("targets_info") or gee.get_session_targets_info(session_id)
-
-        # Pick clusters & all counted points to annotate directly on the print
-        print_clusters = (
-            spatial_result.get("clusters")
-            if spatial_result and spatial_result.get("clusters")
-            else (targets_info[0].get("clusters") if targets_info else None)
-        )
-        print_all_points = spatial_result.get("all_points") if spatial_result else None
-
-        # 2. Obtain map print ("screenshot") across the full effective scope for Gemini Vision
-        screenshot_bytes: Optional[bytes] = None
+        api_key = _get_gemini_key()
+        targets_info_req = data.get("targets_info")
         browser_b64 = data.get("screenshot_base64")
-        prefer_browser = bool(data.get("prefer_browser_screenshot", False)) and not spatial_result
+        prefer_browser_req = bool(data.get("prefer_browser_screenshot", False))
+        stream = bool(data.get("stream", False))
 
-        if prefer_browser and browser_b64:
-            raw_b64 = browser_b64.split(",")[-1]
-            screenshot_bytes = base64.b64decode(raw_b64)
-        else:
-            try:
-                screenshot_bytes = gee.render_composite_print(
+        def worker(emit: Callable[[str, str], None]) -> Dict[str, Any]:
+            # 1. Exact GEE spatial relation or broad-scope high-res counting
+            spatial_result = None
+            spatial_op = plan.get("spatial_operation")
+            op_type = str(spatial_op.get("type", "")).lower() if isinstance(spatial_op, dict) else ""
+            ref_point = spatial_op.get("reference_point") if isinstance(spatial_op, dict) else None
+
+            if op_type == "count_islands":
+                emit("Detectando ilhas em alta resolução (30 m) no Earth Engine…", "Earth Engine")
+                spatial_result = gee.compute_island_count(
                     session_id=session_id,
-                    bounds=effective_bounds,
-                    ano=ano,
-                    dimensions=1024,
+                    bounds=bounds,
+                    analysis_scope=analysis_scope,
                     reference_point=ref_point,
-                    clusters=print_clusters,
-                    all_points=print_all_points,
+                    ano=ano,
+                    highlight_color=highlight_color,
+                    project=project,
+                    debug=debug,
+                )
+            elif op_type == "count" and spatial_op.get("primary_target_id"):
+                emit("Contando manchas em alta resolução no Earth Engine…", "Earth Engine")
+                spatial_result = gee.compute_broad_count(
+                    session_id=session_id,
+                    primary_target_id=spatial_op["primary_target_id"],
+                    bounds=bounds,
+                    analysis_scope=analysis_scope,
+                    reference_point=ref_point,
+                    highlight_color=highlight_color,
+                    project=project,
+                )
+            elif (
+                isinstance(spatial_op, dict)
+                and spatial_op.get("primary_target_id")
+                and (spatial_op.get("reference_target_id") or ref_point)
+            ):
+                emit("Calculando proximidade espacial no Earth Engine…", "Earth Engine")
+                spatial_result = gee.compute_spatial_relation(
+                    session_id=session_id,
+                    relation_type=op_type or "nearest",
+                    primary_target_id=spatial_op["primary_target_id"],
+                    reference_target_id=spatial_op.get("reference_target_id"),
+                    bounds=bounds,
+                    zoom=zoom,
+                    max_distance_m=spatial_op.get("max_distance_m"),
+                    proximity_pct=proximity_pct,
+                    reference_point=ref_point,
                     analysis_scope=analysis_scope,
                     highlight_color=highlight_color,
                     project=project,
                 )
-            except Exception:
-                if browser_b64:
-                    raw_b64 = browser_b64.split(",")[-1]
-                    screenshot_bytes = base64.b64decode(raw_b64)
-                else:
-                    raise
 
-        # 3. Multimodal Gemini Vision analysis -> Answer + GeoJSON highlight layer
-        analysis = analyze_map_print(
-            question=question,
-            plan=plan,
-            targets_info=targets_info,
-            spatial_result=spatial_result,
-            viewport_bounds=effective_bounds,
-            screenshot_bytes=screenshot_bytes,
-            api_key=_get_gemini_key(),
-        )
+            # Effective bounds cover the entire broad analysis scope (even if user zoomed in to click!)
+            resolved_bounds, _, _ = gee.resolve_analysis_scope(analysis_scope, bounds)
+            effective_bounds = (
+                spatial_result.get("scope_bounds")
+                if spatial_result and spatial_result.get("scope_bounds")
+                else resolved_bounds
+            )
 
-        print_preview = "data:image/png;base64," + base64.b64encode(screenshot_bytes).decode("ascii")
+            # Gather target info (including clusters passed from frontend if available)
+            targets_info = targets_info_req or gee.get_session_targets_info(session_id)
 
-        return jsonify(
-            {
+            # Pick clusters & all counted points to annotate directly on the print
+            print_clusters = (
+                spatial_result.get("clusters")
+                if spatial_result and spatial_result.get("clusters")
+                else (targets_info[0].get("clusters") if targets_info else None)
+            )
+            print_all_points = spatial_result.get("all_points") if spatial_result else None
+
+            # 2. Obtain map print ("screenshot") across the full effective scope for Gemini Vision
+            screenshot_bytes: Optional[bytes] = None
+            prefer_browser = prefer_browser_req and not spatial_result
+
+            if prefer_browser and browser_b64:
+                raw_b64 = browser_b64.split(",")[-1]
+                screenshot_bytes = base64.b64decode(raw_b64)
+            else:
+                emit("Renderizando print georreferenciado do mapa…", "Mapa")
+                try:
+                    screenshot_bytes = gee.render_composite_print(
+                        session_id=session_id,
+                        bounds=effective_bounds,
+                        ano=ano,
+                        dimensions=1024,
+                        reference_point=ref_point,
+                        clusters=print_clusters,
+                        all_points=print_all_points,
+                        analysis_scope=analysis_scope,
+                        highlight_color=highlight_color,
+                        project=project,
+                    )
+                except Exception:
+                    if browser_b64:
+                        raw_b64 = browser_b64.split(",")[-1]
+                        screenshot_bytes = base64.b64decode(raw_b64)
+                    else:
+                        raise
+
+            # 3. Multimodal Gemini Vision analysis -> Answer + GeoJSON highlight layer
+            emit("Gemini está gerando insights a partir do mapa e dos dados…", "Gemini Vision")
+            analysis = analyze_map_print(
+                question=question,
+                plan=plan,
+                targets_info=targets_info,
+                spatial_result=spatial_result,
+                viewport_bounds=effective_bounds,
+                screenshot_bytes=screenshot_bytes,
+                api_key=api_key,
+            )
+
+            print_preview = "data:image/png;base64," + base64.b64encode(screenshot_bytes).decode("ascii")
+
+            return {
                 "ok": True,
                 "spatial_result": spatial_result,
                 "analysis": analysis,
                 "effective_bounds": effective_bounds,
                 "print_preview": print_preview,
             }
-        )
+
+        if stream:
+            return _stream_ndjson(worker)
+        return jsonify(worker(lambda *_: None))
     except Exception as exc:
         return _error_response(exc, status=400)
 
