@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Symbolic Map</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Fullscreen Map -->
+  <div id="map"></div>
+
+  <!-- Minimal Top-Left Brand Pill (links to dedication page) -->
+  <a href="/agradecimentos" class="brand-pill" title="Sobre o Symbolic Map e agradecimentos ao Grupo de Feature Maps">
+    <span class="brand-dot"></span>
+    <span class="brand-name">Symbolic Map</span>
+    <span class="brand-tag">FM</span>
+  </a>
+
+  <!-- Floating Reopen Answer/Chat Pill (shown when answer card is minimized) -->
+  <button id="btn-reopen-answer" class="reopen-pill hidden" title="Reabrir resposta e discussão">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+    </svg>
+    <span id="reopen-question-text" class="reopen-text">Ver resposta e chat</span>
+    <span id="reopen-chat-badge" class="count-badge hidden">0</span>
+  </button>
+
+  <!-- Top-Right Minimal Controls (Status + Saved + Layers + Credits + Settings) -->
+  <div class="top-right-bar">
+    <button id="btn-gee-status" class="pill-btn status-pill" title="Status do Google Earth Engine">
+      <span class="status-dot connecting" id="gee-dot"></span>
+      <span id="gee-status-text">Conectando GEE…</span>
+    </button>
+    <button id="btn-saved" class="pill-btn icon-pill" title="Análises salvas">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+      </svg>
+      <span>Salvos</span>
+      <span id="saved-count-badge" class="count-badge hidden">0</span>
+    </button>
+    <button id="btn-layers" class="pill-btn icon-pill" title="Camadas do mapa">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+        <polyline points="2 17 12 22 22 17"></polyline>
+        <polyline points="2 12 12 17 22 12"></polyline>
+      </svg>
+      <span>Camadas</span>
+    </button>
+    <a href="/agradecimentos" class="pill-btn icon-only" title="Agradecimentos · Grupo de Feature Maps" aria-label="Agradecimentos">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+        <circle cx="9" cy="7" r="4"></circle>
+        <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+        <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+      </svg>
+    </a>
+    <button id="btn-settings" class="pill-btn icon-only" title="Configurações (API Key, GEE, minimalDistance)">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="12" cy="12" r="3"></circle>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+      </svg>
+    </button>
+  </div>
+
+  <!-- Floating Saved Analyses Popover -->
+  <div id="saved-popover" class="glass-panel saved-popover hidden">
+    <div class="panel-header">
+      <span>Análises Salvas</span>
+      <button class="close-btn" id="close-saved">&times;</button>
+    </div>
+    <div id="saved-list" class="saved-list"></div>
+  </div>
+
+  <!-- Floating Layers Popover -->
+  <div id="layers-popover" class="glass-panel layers-popover hidden">
+    <div class="panel-header">
+      <span>Camadas do Mapa</span>
+      <button class="close-btn" id="close-layers">&times;</button>
+    </div>
+    <div id="layers-list" class="layers-list"></div>
+  </div>
+
+  <!-- Guided Target-Marking Banner (Top-Center, shown only when user needs to click a target) -->
+  <div id="marking-banner" class="glass-panel marking-banner hidden">
+    <div class="marking-row">
+      <span class="pulse-dot" id="marking-dot"></span>
+      <div class="marking-copy">
+        <div class="marking-step" id="marking-step">Passo 1 de 1</div>
+        <div class="marking-prompt" id="marking-prompt">Clique no mapa em um exemplo do alvo.</div>
+      </div>
+      <div class="marking-controls">
+        <label class="micro-select-wrap micro-color-wrap" title="Cor da camada desta classe no mapa">
+          <span>Cor</span>
+          <input id="marking-color" type="color" value="#00e5a0" />
+        </label>
+        <label class="micro-select-wrap" title="Área de abrangência da análise (independente do zoom do clique)">
+          <span>Escopo</span>
+          <select id="marking-scope">
+            <option value="viewport">Tela atual</option>
+            <option value="15">Raio 15 km</option>
+            <option value="25">Raio 25 km</option>
+            <option value="50">Raio 50 km</option>
+            <option value="100">Raio 100 km</option>
+          </select>
+        </label>
+        <label class="micro-select-wrap" title="Tamanho da janela de amostragem do alvo (px de 30m)">
+          <span>Alvo</span>
+          <select id="marking-window">
+            <option value="1">1×1 px</option>
+            <option value="3" selected>3×3 px</option>
+            <option value="5">5×5 px</option>
+            <option value="7">7×7 px</option>
+            <option value="11">11×11 px</option>
+          </select>
+        </label>
+        <button id="btn-cancel-flow" class="ghost-btn" title="Cancelar">Cancelar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Loading Pill (Top-Center) -->
+  <div id="busy-pill" class="glass-panel busy-pill hidden">
+    <div class="spinner"></div>
+    <span id="busy-text">Processando…</span>
+  </div>
+
+  <!-- Floating Answer Card (Top-Left, appears after analysis) -->
+  <aside id="answer-card" class="glass-panel answer-card hidden">
+    <div class="panel-header">
+      <div class="answer-title-wrap">
+        <span class="ai-badge">IA + GEE</span>
+        <span id="answer-question" class="answer-question"></span>
+      </div>
+      <button class="close-btn" id="close-answer" title="Recolher painel (você pode reabrir no canto superior esquerdo)">&minus;</button>
+    </div>
+
+    <div class="answer-scroll" id="answer-scroll">
+      <p id="answer-text" class="answer-text"></p>
+
+      <div id="answer-metrics" class="answer-metrics hidden"></div>
+
+      <div id="highlights-wrap" class="highlights-wrap hidden">
+        <div class="section-label">Destaques marcados na Layer</div>
+        <div id="highlights-list" class="highlights-list"></div>
+      </div>
+
+      <div id="discussion-wrap" class="discussion-wrap">
+        <div class="section-label">Discussão sobre este resultado</div>
+        <div id="discussion-prompts" class="discussion-prompts">
+          <button type="button" class="mini-chip" data-msg="Qual é o destaque mais relevante e por quê?">Mais relevante?</button>
+          <button type="button" class="mini-chip" data-msg="Quais padrões geográficos ou riscos ambientais você identifica neste mapa?">Padrões e riscos</button>
+          <button type="button" class="mini-chip" data-msg="Faça um resumo executivo objetivo com os principais números deste resultado.">Resumo executivo</button>
+        </div>
+        <div id="discussion-messages" class="discussion-messages"></div>
+      </div>
+    </div>
+
+    <form id="discuss-form" class="discuss-bar" autocomplete="off">
+      <input
+        id="discuss-input"
+        type="text"
+        placeholder="Discutir este resultado… (ex: qual a maior ilha?)"
+      />
+      <button type="submit" id="discuss-submit" class="discuss-send-btn" title="Enviar pergunta de acompanhamento">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <line x1="22" y1="2" x2="11" y2="13"></line>
+          <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+        </svg>
+      </button>
+    </form>
+
+    <div class="answer-actions">
+      <button id="btn-save-analysis" class="primary-btn btn-sm" title="Salvar pergunta, resposta e visualização">Salvar</button>
+      <button id="btn-export-html" class="secondary-btn" title="Baixar relatório completo em HTML">HTML</button>
+      <button id="btn-export-geojson" class="secondary-btn" title="Baixar camadas em GeoJSON (QGIS)">GeoJSON</button>
+      <button id="btn-show-print" class="secondary-btn hidden" title="Visualizar ou baixar o print do mapa">Print</button>
+      <button id="btn-recompute" class="ghost-btn" title="Recalcular na área original da pergunta (mesmo se você moveu o mapa)">Recalcular</button>
+      <button id="btn-recompute-here" class="ghost-btn hidden" title="Aplicar os mesmos alvos à nova área visível do mapa">Nesta tela</button>
+      <button id="btn-clear-all" class="ghost-btn">Limpar</button>
+    </div>
+  </aside>
+
+  <!-- Minimal Bottom-Center Ask Bar -->
+  <div class="ask-container">
+    <div id="example-chips" class="example-chips">
+      <button class="chip" data-q="Quantas ilhas existem perto de Paraty?">Quantas ilhas perto de Paraty?</button>
+      <button class="chip" data-q="Quais os manguezais mais próximos de São Luís?">Manguezais mais próximos de São Luís</button>
+      <button class="chip" data-q="Onde estão os manguezais mais próximos de cidades?">Manguezais mais próximos de cidades</button>
+    </div>
+
+    <form id="ask-form" class="ask-bar glass-panel" autocomplete="off">
+      <div class="ask-icon" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2L12 2Z"></path>
+        </svg>
+      </div>
+      <input
+        id="ask-input"
+        type="text"
+        placeholder="Pergunte ao Symbolic Map… ex: Quantas ilhas existem perto de Paraty?"
+      />
+      <button type="submit" id="ask-submit" class="primary-btn">Perguntar</button>
+    </form>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="glass-panel modal-card">
+      <div class="panel-header">
+        <span>Configurações — IA, GEE e minimalDistance</span>
+        <button class="close-btn" id="close-settings">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="cfg-gemini-key">Google Gemini API Key <small>(opcional se já estiver no .env)</small></label>
+          <input id="cfg-gemini-key" type="password" placeholder="AIza..." />
+        </div>
+
+        <div class="form-group">
+          <label for="cfg-gee-project">GEE Cloud Project ID <small>(opcional se já estiver no .env)</small></label>
+          <div class="inline-row">
+            <input id="cfg-gee-project" type="text" placeholder="ex: ee-seu-usuario ou projeto-gcp" />
+            <button id="btn-reconnect-gee" class="secondary-btn" type="button">Conectar</button>
+          </div>
+        </div>
+
+        <hr class="divider" />
+        <div class="section-label">Parâmetros do minimalDistance</div>
+
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="cfg-ano">Ano dos dados</label>
+            <input id="cfg-ano" type="number" value="2020" min="2015" max="2025" />
+          </div>
+          <div class="form-group">
+            <label for="cfg-perc">% mais parecidos: <strong id="lbl-perc">5%</strong></label>
+            <input id="cfg-perc" type="range" min="1" max="25" step="1" value="5" />
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="form-group">
+            <label for="cfg-peso-fm">Peso FM: <strong id="lbl-fm">1.0</strong></label>
+            <input id="cfg-peso-fm" type="range" min="0" max="1" step="0.05" value="1" />
+          </div>
+          <div class="form-group">
+            <label for="cfg-peso-mos">Peso Mosaico: <strong id="lbl-mos">0.5</strong></label>
+            <input id="cfg-peso-mos" type="range" min="0" max="1" step="0.05" value="0.5" />
+          </div>
+          <div class="form-group">
+            <label for="cfg-peso-harm">Peso Harm.: <strong id="lbl-harm">1.0</strong></label>
+            <input id="cfg-peso-harm" type="range" min="0" max="1" step="0.05" value="1" />
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="form-group">
+            <label for="cfg-metrica">Métrica FM</label>
+            <select id="cfg-metrica">
+              <option value="euclidiana">Euclidiana</option>
+              <option value="cosseno">Cosseno</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="cfg-norm">Normalização</label>
+            <select id="cfg-norm">
+              <option value="posto">Percentil</option>
+              <option value="mediana">Dividir p/ mediana</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="cfg-regra">Combinação</label>
+            <select id="cfg-regra">
+              <option value="media">Média ponderada</option>
+              <option value="todas">Pior percentil</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="cfg-prox-pct">Proximidade espacial (top %): <strong id="lbl-prox">20%</strong></label>
+            <input id="cfg-prox-pct" type="range" min="5" max="50" step="5" value="20" />
+          </div>
+          <div class="form-group checkbox-group">
+            <label>
+              <input id="cfg-suavizar" type="checkbox" />
+              Suavizar mapa com janela do alvo
+            </label>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="cfg-target1-color">Cor padrão · Classe 1</label>
+            <div class="color-picker-row">
+              <input id="cfg-target1-color" type="color" value="#00e5a0" />
+              <span id="lbl-target1-hex" class="hex-label">#00e5a0</span>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="cfg-target2-color">Cor padrão · Classe 2</label>
+            <div class="color-picker-row">
+              <input id="cfg-target2-color" type="color" value="#ff6b35" />
+              <span id="lbl-target2-hex" class="hex-label">#ff6b35</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="cfg-highlight-color">Cor de destaque (Highlight)</label>
+          <div class="color-picker-row">
+            <input id="cfg-highlight-color" type="color" value="#a855f7" />
+            <div class="color-swatches" id="highlight-swatches">
+              <button type="button" class="swatch-btn" data-color="#a855f7" style="background:#a855f7" title="Violeta (padrão)"></button>
+              <button type="button" class="swatch-btn" data-color="#ec4899" style="background:#ec4899" title="Magenta"></button>
+              <button type="button" class="swatch-btn" data-color="#06b6d4" style="background:#06b6d4" title="Ciano"></button>
+              <button type="button" class="swatch-btn" data-color="#ffea00" style="background:#ffea00" title="Amarelo"></button>
+              <button type="button" class="swatch-btn" data-color="#ff6b35" style="background:#ff6b35" title="Laranja"></button>
+            </div>
+            <span id="lbl-highlight-hex" class="hex-label">#a855f7</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-save-settings" class="primary-btn" type="button">Salvar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Print Preview Modal -->
+  <div id="print-modal" class="modal-backdrop hidden">
+    <div class="glass-panel modal-card print-modal-card">
+      <div class="panel-header">
+        <span>Print enviado para a Gemini Vision</span>
+        <div class="inline-row">
+          <button id="btn-download-print" class="secondary-btn" type="button">Baixar PNG</button>
+          <button class="close-btn" id="close-print">&times;</button>
+        </div>
+      </div>
+      <div class="print-modal-body">
+        <img id="print-preview-img" alt="Print do mapa analisado pela LLM" />
+      </div>
+    </div>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script src="/app.js"></script>
+</body>
+</html>

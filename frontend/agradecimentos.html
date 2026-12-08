@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sobre — Symbolic Map</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #070b14;
+      --surface: rgba(15, 23, 42, 0.72);
+      --border: rgba(255, 255, 255, 0.11);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --violet: #a855f7;
+      --emerald: #00e5a0;
+      --cyan: #38bdf8;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      min-height: 100vh;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background:
+        radial-gradient(circle at 18% 12%, rgba(168, 85, 247, 0.22), transparent 42%),
+        radial-gradient(circle at 84% 22%, rgba(0, 229, 160, 0.14), transparent 40%),
+        radial-gradient(circle at 50% 92%, rgba(56, 189, 248, 0.12), transparent 45%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.7;
+      padding: 28px 20px 64px;
+    }
+
+    .container {
+      max-width: 860px;
+      margin: 0 auto;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 44px;
+    }
+
+    .back-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 16px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      backdrop-filter: blur(14px);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 500;
+      transition: border-color 0.16s, background 0.16s, transform 0.12s;
+    }
+
+    .back-link:hover {
+      border-color: rgba(168, 85, 247, 0.6);
+      background: rgba(25, 34, 56, 0.9);
+      transform: translateY(-1px);
+    }
+
+    .group-tag {
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--emerald);
+      background: rgba(0, 229, 160, 0.12);
+      border: 1px solid rgba(0, 229, 160, 0.32);
+      padding: 5px 13px;
+      border-radius: 999px;
+    }
+
+    /* Hero */
+    .hero {
+      text-align: center;
+      margin-bottom: 42px;
+    }
+
+    .hero h1 {
+      font-size: clamp(36px, 5.2vw, 54px);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      margin-bottom: 14px;
+      background: linear-gradient(120deg, #ffffff 15%, #e9d5ff 55%, #6ee7b7 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .hero-sub {
+      max-width: 660px;
+      margin: 0 auto;
+      font-size: 16.5px;
+      color: #cbd5e1;
+      line-height: 1.65;
+    }
+
+    /* Essay Card */
+    .essay-card {
+      padding: 34px 36px;
+      border-radius: 22px;
+      background: var(--surface);
+      backdrop-filter: blur(16px);
+      border: 1px solid var(--border);
+      margin-bottom: 24px;
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.32);
+    }
+
+    .eyebrow {
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--violet);
+      margin-bottom: 10px;
+    }
+
+    .essay-card h2 {
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 20px;
+      color: #ffffff;
+    }
+
+    .essay-card p {
+      font-size: 15.5px;
+      color: #dbe4f0;
+      margin-bottom: 18px;
+    }
+
+    .essay-card p:last-child {
+      margin-bottom: 0;
+    }
+
+    .essay-card strong {
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .essay-card em {
+      color: #e9d5ff;
+      font-style: italic;
+    }
+
+    .pull-quote {
+      margin: 24px 0;
+      padding: 18px 22px;
+      border-left: 3px solid var(--violet);
+      background: rgba(168, 85, 247, 0.09);
+      border-radius: 0 14px 14px 0;
+      font-size: 15.5px;
+      font-weight: 500;
+      color: #f3e8ff;
+      line-height: 1.65;
+    }
+
+    /* Three Conceptual Pillars */
+    .pillars-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 16px;
+      margin-bottom: 28px;
+    }
+
+    .pillar-card {
+      padding: 22px;
+      border-radius: 18px;
+      background: var(--surface);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-top: 2px solid var(--pillar-color, var(--violet));
+    }
+
+    .pillar-num {
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--pillar-color, var(--violet));
+      margin-bottom: 8px;
+    }
+
+    .pillar-card h3 {
+      font-size: 16px;
+      font-weight: 700;
+      color: #ffffff;
+      margin-bottom: 8px;
+    }
+
+    .pillar-card p {
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+
+    /* Collective Acknowledgment Card */
+    .dedication-card {
+      padding: 30px 34px;
+      border-radius: 22px;
+      background: linear-gradient(135deg, rgba(168, 85, 247, 0.13), rgba(0, 229, 160, 0.08));
+      border: 1px solid rgba(168, 85, 247, 0.3);
+      text-align: center;
+      margin-bottom: 36px;
+    }
+
+    .dedication-card h2 {
+      font-size: 20px;
+      font-weight: 700;
+      margin-bottom: 12px;
+      color: #ffffff;
+    }
+
+    .dedication-card p {
+      max-width: 720px;
+      margin: 0 auto 14px;
+      font-size: 15px;
+      color: #e2e8f0;
+      line-height: 1.75;
+    }
+
+    .dedication-card p:last-child {
+      margin-bottom: 0;
+      font-size: 13.5px;
+      color: #cbd5e1;
+    }
+
+    .cta-wrap {
+      text-align: center;
+    }
+
+    .primary-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 24px;
+      border-radius: 999px;
+      background: var(--violet);
+      color: #ffffff;
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 700;
+      box-shadow: 0 10px 28px rgba(168, 85, 247, 0.35);
+      transition: transform 0.14s, background 0.16s;
+    }
+
+    .primary-cta:hover {
+      background: #9333ea;
+      transform: translateY(-2px);
+    }
+
+    footer {
+      margin-top: 44px;
+      text-align: center;
+      font-size: 12px;
+      color: #64748b;
+    }
+
+    @media (max-width: 640px) {
+      .essay-card, .dedication-card {
+        padding: 24px 20px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <a href="/" class="back-link">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <polyline points="15 18 9 12 15 6"></polyline>
+        </svg>
+        Voltar ao Symbolic Map
+      </a>
+      <span class="group-tag">Grupo de Feature Maps</span>
+    </header>
+
+    <section class="hero">
+      <h1>Symbolic Map</h1>
+      <p class="hero-sub">
+        Do pixel ao conceito: uma exploração sobre representações em espaço latente,
+        legendas simbólicas e raciocínio geoespacial mediado por modelos de linguagem.
+      </p>
+    </section>
+
+    <article class="essay-card">
+      <div class="eyebrow">A Ideia por Trás do Nome</div>
+      <h2>Por que chamamos de Symbolic Map?</h2>
+
+      <p>
+        No mapeamento de uso e cobertura da terra, raramente lidamos com fronteiras absolutas.
+        Uma <em>floresta</em>, um <em>manguezal</em>, uma <em>área urbana</em> ou uma <em>formação campestre</em>
+        não são objetos rigidamente separados na paisagem — são <strong>conceitos simbólicos de legenda</strong>.
+        A palavra funciona como um símbolo que condensa um padrão complexo de uso, estrutura e dinâmica temporal
+        da superfície terrestre.
+      </p>
+
+      <p>
+        Por ser simbólica, a própria definição de uma classe pode variar conforme a pergunta, a região e o olhar
+        de quem interpreta a imagem, especialmente quando não existe uma chave de interpretação única e fechada.
+        Aquilo que um especialista reconhece como borda de floresta, regeneração ou apicum depende do contexto —
+        e impor apenas categorias rígidas muitas vezes reduz a riqueza do território.
+      </p>
+
+      <div class="pull-quote">
+        O espaço latente é simbólico, os nomes de legenda são simbólicos — e, no Symbolic Map,
+        tudo isso converge em embeddings simbólicos interpretados por uma LLM.
+      </div>
+
+      <p>
+        A ideia do <strong>Symbolic Map</strong> parte exatamente da <strong>representação em espaço latente</strong>.
+        Ao combinar <strong>Feature Maps</strong>, mosaicos espectrais de satélite e séries temporais harmônicas,
+        cada ponto do território passa a existir como um vetor contínuo onde a proximidade matemática traduz
+        afinidade de paisagem. Em vez de depender de uma legenda pré-fixada, o usuário define na hora a sua própria
+        chave de interpretação com um clique no mapa, ancorando o conceito linguístico diretamente no espaço latente.
+      </p>
+
+      <p>
+        A partir desse encontro, o motor espacial projeta similaridades, proximidades e contagens em alta resolução
+        sobre o território, enquanto uma <strong>LLM multimodal</strong> recebe esses símbolos — textuais, estatísticos
+        e visuais — para interpretar o mapa, responder em linguagem natural e abrir uma discussão viva sobre o espaço geográfico.
+      </p>
+    </article>
+
+    <section class="pillars-grid">
+      <div class="pillar-card" style="--pillar-color:#00e5a0">
+        <div class="pillar-num">01 · Conceito</div>
+        <h3>Legenda Simbólica</h3>
+        <p>
+          Palavras como <em>floresta</em> ou <em>manguezal</em> representam padrões variáveis do território.
+          O clique do usuário estabelece, em tempo real, a chave de interpretação para aquela pergunta.
+        </p>
+      </div>
+
+      <div class="pillar-card" style="--pillar-color:#a855f7">
+        <div class="pillar-num">02 · Representação</div>
+        <h3>Espaço Latente</h3>
+        <p>
+          Feature Maps, bandas espectrais e harmônicos convertem a paisagem em vetores contínuos,
+          permitindo medir similaridade além de regras rígidas.
+        </p>
+      </div>
+
+      <div class="pillar-card" style="--pillar-color:#38bdf8">
+        <div class="pillar-num">03 · Raciocínio</div>
+        <h3>Embeddings + LLM</h3>
+        <p>
+          A LLM conecta a linguagem humana às camadas computadas no espaço latente e à leitura visual do mapa,
+          transformando exploração espacial em diálogo.
+        </p>
+      </div>
+    </section>
+
+    <section class="dedication-card">
+      <h2>Agradecimento ao Grupo de Feature Maps</h2>
+      <p>
+        Assim como um Feature Map combina múltiplas dimensões espectrais e temporais para revelar padrões
+        que nenhum canal enxergaria sozinho, o <strong>Symbolic Map</strong> é fruto do esforço conjunto,
+        da curiosidade e da colaboração de <strong>Maria Dias</strong>, <strong>Luiz Cortinhas</strong>,
+        <strong>Barbara</strong>, <strong>Maria Luize</strong>, <strong>Clebson</strong>, <strong>Soltan</strong>
+        e <strong>Yasmin</strong>.
+      </p>
+      <p>
+        As iniciais de todo o time também ecoam no nome <strong>SYMBOLIC</strong> — nossa homenagem a cada conversa,
+        experimento e descoberta construída em conjunto.
+      </p>
+    </section>
+
+    <div class="cta-wrap">
+      <a href="/" class="primary-cta">
+        Explorar o Symbolic Map
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <polyline points="9 18 15 12 9 6"></polyline>
+        </svg>
+      </a>
+    </div>
+
+    <footer>
+      Symbolic Map · Grupo de Feature Maps · Google Earth Engine + Gemini Vision
+    </footer>
+  </div>
+</body>
+</html>
