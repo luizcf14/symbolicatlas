@@ -57,4 +57,4 @@ Para publicar no Cloud Run fazendo com que **cada usuário use a própria conta 
 3. **Permissão nos assets**: cada usuário final precisa ter acesso de leitura aos assets configurados em `backend/gee_engine.py` (mosaico, Feature Map COG e harmônicos) ou eles precisam estar compartilhados publicamente / com o grupo.
 
 ## Grupo de Feature Maps
-- **Maria Dias** · **Luiz Cortinhas** · **Barbara** · **Maria Luize** · **Clebson** · **Soltan** · **Yasmin**
+- **Mariana Dias** · **Luiz Cortinhas** · **Barbara** · **Maria Luize** · **Clebson Silva** · **Soltan Galano** · **Yasmin Gelli**
